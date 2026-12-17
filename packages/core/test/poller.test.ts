@@ -174,6 +174,112 @@ test("queue failure keeps cursor", async () => {
   expect(t.health[0]).toEqual({ ok: false, error: "queue message: disk full" });
 });
 
+test("a local getupdates timeout is unhealthy; a subsequent empty server response is healthy", async () => {
+  const { store } = memStore();
+  const inbox = new Inbox(memorySql());
+  const health: PollHealth[] = [];
+  let requests = 0;
+  const client = new IlinkClient(
+    { bot_token: "fake-token", base_url: "https://example.invalid", ilink_bot_id: "bot", ilink_user_id: "owner" },
+    { fetch: async (_url, init) => {
+      if (++requests === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          const s = init!.signal!;
+          s.addEventListener("abort", () => reject(s.reason), { once: true });
+        });
+      }
+      return Response.json({});
+    } },
+  );
+  const ctl = new AbortController();
+  const poller = new Poller({
+    binding: "xiaox", client, store, inbox, media: memSink(), allow: new Set(["owner"]),
+    pollTimeoutMs: -10_000, // Cancel immediately instead of waiting for the 10-second grace timer.
+    retryDelayMs: 0,
+    onHealth(h) {
+      health.push(h);
+      if (h.ok) ctl.abort();
+    },
+  });
+  expect(await poller.run(ctl.signal)).toBe("stopped");
+  expect(health).toEqual([{ ok: false, error: "poll timeout" }, { ok: true }]);
+  expect(requests).toBe(2);
+});
+
+test("cursor read errors do not poll from an empty cursor", async () => {
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  let reads = 0;
+  store.loadCursor = async () => {
+    if (++reads === 1) throw new Error("temporary read failure");
+    return s.cursor;
+  };
+  const t = setup([JSON.stringify({ get_updates_buf: "next" })], { extra: { store } });
+  await until(() => s.cursor === "next", 3000, "cursor recovered");
+  t.ctl.abort();
+  expect(await t.done).toBe("stopped");
+  expect(reads).toBe(2);
+  expect(t.health.slice(0, 2)).toEqual([{ ok: false, error: "load cursor failed" }, { ok: true }]);
+  expect(JSON.parse(t.il.requests[0]!.body).get_updates_buf).toBe("saved");
+});
+
+test("cursor save errors replay the old cursor without duplicate events or premature healthy status", async () => {
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  let writes = 0;
+  store.saveCursor = async (cursor) => {
+    if (++writes === 1) throw new Error("temporary write failure");
+    s.cursor = cursor;
+  };
+  const msg = { message_id: 27, from_user_id: "wxid_owner", context_token: "ctx", item_list: [] };
+  const batch = JSON.stringify({ get_updates_buf: "next", msgs: [msg] });
+  const notifications: string[] = [];
+  const t = setup([batch, batch], {
+    extra: { store, onQueued: (ev: WxEvent) => { notifications.push(ev.event_id); } },
+  });
+  await until(() => s.cursor === "next", 3000, "cursor save recovered");
+  t.ctl.abort();
+  expect(await t.done).toBe("stopped");
+  expect(writes).toBe(2);
+  expect(t.il.requests.slice(0, 2).map(({ body }) => JSON.parse(body).get_updates_buf)).toEqual(["saved", "saved"]);
+  expect(t.health.slice(0, 2)).toEqual([{ ok: false, error: "save cursor failed" }, { ok: true }]);
+  expect(t.events().map((ev) => ev.event_id)).toEqual(["xiaox:27"]);
+  expect(notifications).toEqual(["xiaox:27"]);
+});
+
+test("token save errors do not expose uncommitted messages or tokens and leave the cursor unchanged", async () => {
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  let writes = 0;
+  let retry!: () => void;
+  const blocked = new Promise<void>((resolve) => { retry = resolve; });
+  store.saveTokens = async (tokens) => {
+    if (++writes === 1) throw new Error("temporary write failure");
+    await blocked;
+    s.tokens = { ...tokens };
+  };
+  const msg = { message_id: 28, from_user_id: "wxid_owner", context_token: "fresh", item_list: [] };
+  const batch = JSON.stringify({ get_updates_buf: "next", msgs: [msg] });
+  const t = setup([batch, batch], { extra: { store } });
+  try {
+    await until(() => writes === 2, 3000, "token save retried");
+    expect(t.health).toEqual([{ ok: false, error: "queue message: save context tokens failed" }]);
+    expect(t.client.contextTokens.has("wxid_owner")).toBe(false);
+    expect(t.inbox.stats("xiaox").pending).toBe(0);
+    expect(s.cursor).toBe("saved");
+    expect(t.il.requests.slice(0, 2).map(({ body }) => JSON.parse(body).get_updates_buf)).toEqual(["saved", "saved"]);
+    retry();
+    await until(() => s.cursor === "next", 3000, "token save recovered");
+    expect(s.tokens).toEqual({ wxid_owner: "fresh" });
+    expect(t.client.contextTokens.get("wxid_owner")).toBe("fresh");
+    expect(t.events().map((ev) => ev.event_id)).toEqual(["xiaox:28"]);
+  } finally {
+    retry();
+    t.ctl.abort();
+    await t.done;
+  }
+});
+
 test("onQueued fires once for a new event and swallows callback errors", async () => {
   const msg = { message_id: 41, from_user_id: "wxid_owner", create_time_ms: 1760000000000, item_list: [{ type: 1, text_item: { text: "hi" } }] };
   const queued: WxEvent[] = [];

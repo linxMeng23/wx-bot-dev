@@ -5,6 +5,7 @@ import { ERR_CODE_EXPIRED, type IncomingMessage } from "./types.ts";
 
 /** Per-binding persisted state the poller needs. */
 export interface PollerStore {
+  /** Return an empty string only when no cursor exists; reject read failures. */
   loadCursor(): Promise<string>;
   saveCursor(cursor: string): Promise<void>;
   saveTokens(tokens: Record<string, string>): Promise<void>;
@@ -20,7 +21,7 @@ export interface PollerOptions {
   /** wxids allowed to talk to the bot (the scanned login user). */
   allow: Set<string>;
   log?: (level: "info" | "warn" | "error", msg: string) => void;
-  /** Called after every getupdates round: ok, or the error that made it fail. */
+  /** Reports completed poll rounds and failures (including checkpoint I/O). */
   onHealth?: (h: PollHealth) => void;
   /** Called after a new event is queued (duplicates skipped). Errors are logged, not thrown. */
   onQueued?: (ev: WxEvent) => void | Promise<void>;
@@ -48,8 +49,8 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 
 /**
  * Long-polls getupdates and queues each message in the inbox. The cursor
- * advances only after the whole batch is queued, so a failure replays the
- * batch (the inbox ignores duplicate event ids).
+ * advances only after the whole batch is queued and the checkpoint is saved.
+ * A failed checkpoint can replay the batch (the inbox ignores duplicate event ids).
  */
 export class Poller {
   private readonly o: Required<Omit<PollerOptions, "log" | "onHealth" | "onQueued">> &
@@ -83,12 +84,7 @@ export class Poller {
    */
   async run(signal?: AbortSignal, deadlineMs?: number): Promise<PollerExit> {
     const o = this.o;
-    let cursor = "";
-    try {
-      cursor = await o.store.loadCursor();
-    } catch (err) {
-      this.log("warn", `load cursor: ${(err as Error).message}`);
-    }
+    let cursor: string | undefined;
     let pollTimeout = o.pollTimeoutMs;
     let failures = 0;
 
@@ -100,6 +96,17 @@ export class Poller {
     for (;;) {
       if (signal?.aborted) return "stopped";
       if (deadlineMs !== undefined && Date.now() + pollTimeout + 10_000 > deadlineMs) return "deadline";
+
+      if (cursor === undefined) {
+        try {
+          cursor = await o.store.loadCursor();
+        } catch {
+          this.log("error", "load cursor failed; polling paused");
+          this.health({ ok: false, error: "load cursor failed" });
+          await pause();
+          continue;
+        }
+      }
 
       let resp;
       try {
@@ -124,7 +131,6 @@ export class Poller {
         await pause();
         continue;
       }
-      failures = 0;
       if (resp.longpolling_timeout_ms && resp.longpolling_timeout_ms > 0) pollTimeout = resp.longpolling_timeout_ms;
 
       let queued = true;
@@ -139,22 +145,26 @@ export class Poller {
         }
       }
       if (!queued) {
-        await sleep(o.retryDelayMs, signal);
+        await pause();
         continue;
       }
-      this.health({ ok: true });
-      if (resp.get_updates_buf) {
+      if (resp.get_updates_buf && resp.get_updates_buf !== cursor) {
         try {
           await o.store.saveCursor(resp.get_updates_buf);
-        } catch (err) {
-          this.log("error", `save cursor: ${(err as Error).message}`);
+        } catch {
+          this.log("error", "save cursor failed; cursor unchanged");
+          this.health({ ok: false, error: "save cursor failed" });
+          await pause();
+          continue;
         }
         cursor = resp.get_updates_buf;
       }
+      failures = 0;
+      this.health({ ok: true });
     }
   }
 
-  /** Queue one message; throws only when it could not be queued. */
+  /** Save any new reply context before releasing the message to consumers. */
   private async handle(msg: IncomingMessage): Promise<void> {
     const o = this.o;
     const wxid = msg.from_user_id;
@@ -162,13 +172,13 @@ export class Poller {
       this.log("info", `unallowed sender ${wxid}`);
       return;
     }
-    if (msg.context_token) {
-      o.client.contextTokens.set(wxid, msg.context_token);
+    if (msg.context_token && o.client.contextTokens.get(wxid) !== msg.context_token) {
       try {
-        await o.store.saveTokens(o.client.tokens());
-      } catch (err) {
-        this.log("error", `save context tokens: ${(err as Error).message}`);
+        await o.store.saveTokens({ ...o.client.tokens(), [wxid]: msg.context_token });
+      } catch {
+        throw new Error("save context tokens failed");
       }
+      o.client.contextTokens.set(wxid, msg.context_token);
     }
     const ev = await buildEvent(o.binding, msg, o.client, o.media, (m) => this.log("warn", m));
     if (!o.inbox.add(o.binding, ev.event_id, encodeEvent(ev))) return;
