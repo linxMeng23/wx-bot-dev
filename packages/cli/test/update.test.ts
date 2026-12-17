@@ -18,8 +18,15 @@ test("asset names match release files", () => {
 });
 
 test("keepalive default binary path follows the install location", () => {
-  const script = 'WXBOT="${WXBOT:-$HOME/.local/bin/wx-bot}"\n';
-  expect(keepaliveFor(script, "/usr/local/bin/wx-bot")).toBe('WXBOT="${WXBOT:-/usr/local/bin/wx-bot}"\n');
+  const script = '#!/bin/sh\nWXBOT="\u0024{WXBOT:-$HOME/.local/bin/wx-bot}"\nprintf "%s" "$WXBOT"\n';
+  const binary = "/usr/local/bot's & services/$1/wx-bot";
+  const rendered = keepaliveFor(script, binary);
+  const implicit = Bun.spawnSync(["/bin/sh", "-c", rendered], { env: {} });
+  expect(implicit.exitCode).toBe(0);
+  expect(implicit.stdout.toString()).toBe(binary);
+  const explicit = Bun.spawnSync(["/bin/sh", "-c", rendered], { env: { WXBOT: "/my/override" } });
+  expect(explicit.exitCode).toBe(0);
+  expect(explicit.stdout.toString()).toBe("/my/override");
 });
 
 test("release source is explicit and has no credentials or URL decorations", () => {

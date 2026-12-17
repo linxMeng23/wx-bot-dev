@@ -81,7 +81,10 @@ export const KEEPALIVE_ASSET = "wx-bot-keepalive";
 
 /** Point the keepalive script's default binary path at where wx-bot is installed. */
 export function keepaliveFor(script: string, binary: string): string {
-  return script.replace("$HOME/.local/bin/wx-bot", binary);
+  const quoted = "'" + binary.replaceAll("'", "'\\''") + "'";
+  // Assign the default before the helper runs; do not interpolate a path
+  // inside that helper's existing shell source. An explicit WXBOT still wins.
+  return "#!/bin/sh\nWXBOT=\u0024{WXBOT:-" + quoted + "}\n" + script;
 }
 
 function writeKeepalive(script: string, binary: string): string {

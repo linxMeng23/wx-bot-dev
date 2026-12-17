@@ -19,6 +19,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
+      - run: node packages/cloudflare/test/smoke-durable-restart.mjs
 
   docker:
     runs-on: ubuntu-24.04

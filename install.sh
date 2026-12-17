@@ -4,26 +4,27 @@
 #   ./install.sh                      # build from an authenticated checkout
 #   WXBOT_ARTIFACT_DIR=/path/to/vX.Y.Z ./install.sh --version vX.Y.Z
 #
-# Upgrading keeps config, login state and inbox; a running service is restarted.
+# Upgrading keeps config, login state and inbox; use --no-restart to leave services alone.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Install or upgrade wx-bot (Linux / macOS only).
 
-Usage: install.sh [--system] [--service] [--prefix DIR] [--version vX.Y.Z] [--release]
+Usage: install.sh [--system] [--service] [--prefix DIR] [--version vX.Y.Z] [--release] [--no-restart]
 
 From a checkout with Bun installed it builds from source. For a prepared release,
 set WXBOT_ARTIFACT_DIR to the local artifact directory and pin --version. Both
 the platform binary and keepalive helper are verified before installation. An existing
 install is upgraded in place: config, login state and inbox are kept, and a
-running wx-bot service is restarted.
+running wx-bot service is restarted unless --no-restart is specified.
 
   --system    install to /usr/local/bin (default: ~/.local/bin)
   --service   install systemd --user unit (Linux) or launchd plist (macOS)
   --prefix    install prefix (default ~/.local or /usr/local with --system)
   --version   require this exact release tag for the local artifact directory
   --release   use the local release artifacts, also requires --version
+  --no-restart  do not restart a running service on upgrade or reinstall
 EOF
 }
 
@@ -32,6 +33,7 @@ SERVICE=0
 PREFIX=""
 TAG=""
 FORCE_RELEASE=0
+NO_RESTART=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,6 +42,7 @@ while [[ $# -gt 0 ]]; do
     --prefix) [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }; PREFIX="$2"; shift 2 ;;
     --version) [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }; TAG="$2"; shift 2 ;;
     --release) FORCE_RELEASE=1; shift ;;
+    --no-restart) NO_RESTART=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage; exit 2 ;;
   esac
@@ -108,6 +111,18 @@ fi
 
 repo_file() {
   cp "$ROOT/$1" "$2"
+}
+
+quote_sh_path() {
+  local escaped
+  escaped="$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+  printf "'%s'" "$escaped"
+}
+
+xml_sed_replacement() {
+  # Encode XML text first, then escape the sed replacement syntax itself.
+  printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+    | sed 's/[\\&|]/\\&/g'
 }
 
 # Do not let checksum tools skip a missing, duplicated, or malformed asset
@@ -199,7 +214,10 @@ mv -f "${TARGET}.new.$$" "$TARGET"
 
 # ---------- keepalive helper (refreshed on every install / upgrade) ----------
 # Periodic health check; only the configured service manager owns startup.
-sed 's|\$HOME/.local/bin/wx-bot|'"${TARGET}"'|' "$TMP/keepalive" > "$TMP/keepalive.sh"
+{
+  printf '#!/bin/sh\nWXBOT=\044{WXBOT:-%s}\n' "$(quote_sh_path "$TARGET")"
+  cat "$TMP/keepalive"
+} > "$TMP/keepalive.sh"
 install -m 0755 "$TMP/keepalive.sh" "${BINDIR}/wx-bot-keepalive"
 echo "installed ${BINDIR}/wx-bot-keepalive"
 
@@ -272,8 +290,10 @@ if [[ "$SERVICE" -eq 1 ]]; then
     mkdir -p "$LOGDIR"
     repo_file deploy/launchd/com.lawrencewzen.wx-bot.plist "$TMP/plist"
     # launchd does not expand ~; write absolute, user-writable log paths.
-    sed -e "s|/usr/local/bin/wx-bot|${TARGET}|g" \
-        -e "s|~/Library/Logs|${LOGDIR}|g" \
+    PLIST_BIN="$(xml_sed_replacement "$(quote_sh_path "$TARGET")")"
+    PLIST_LOGDIR="$(xml_sed_replacement "$LOGDIR")"
+    sed -e "s|/usr/local/bin/wx-bot|${PLIST_BIN}|g" \
+        -e "s|~/Library/Logs|${PLIST_LOGDIR}|g" \
         "$TMP/plist" > "$PLIST_DST"
     echo "installed $PLIST_DST (logs: ${LOGDIR}/wx-bot.log)"
     [[ -z "$OLD_VERSION" ]] && echo "load with: launchctl load $PLIST_DST"
@@ -313,7 +333,11 @@ if [[ -n "$OLD_VERSION" ]]; then
     echo "wx-bot upgraded: ${OLD_VERSION} -> ${NEW_VERSION} (${TARGET})"
   fi
   echo "Config, login state and inbox are retained; an expired login still requires reauthorization."
-  restart_service
+  if [[ "$NO_RESTART" -eq 0 ]]; then
+    restart_service
+  else
+    echo "Skipped service restart (--no-restart)."
+  fi
   cat <<EOF
 
 To upgrade later, use a pinned maintenance artifact or rebuild from the checkout.
