@@ -7,12 +7,12 @@
 3. **从同标签维护版 checkout 安装**：
 
    ```bash
-   WXBOT_ARTIFACT_DIR=/path/to/vX.Y.Z ./install.sh --version vX.Y.Z
+   WXBOT_ARTIFACT_DIR=/path/to/vX.Y.Z ./install.sh --version vX.Y.Z --no-restart
    wx-bot version
    wx-bot health --recovery-check
    ```
 
-   缺件、校验失败或二进制报告的版本不符时停止。实际主机操作前确认服务允许重启。以 `ready` 和一轮本人微信收发验收，而不是仅看进程运行。
+   缺件、校验失败或二进制报告的版本不符时停止。此命令只换制品，不重启服务。确认目标服务允许重启后，由已选定的管理器执行一次重启，不另起进程。以 `ready` 和一轮本人微信收发验收，而不是仅看进程运行。
 4. **可选的显式镜像**：只有运营方已提供可信维护版发行镜像时，才用 `WXBOT_RELEASE_BASE=https://mirror.example/releases wx-bot update --version vX.Y.Z`。镜像须自己在 `/download/vX.Y.Z/` 下直接提供同版本文件，不接受重定向。URL 不嵌入凭据；需鉴权的发行走第 2 步。`wx-bot update --check --version vX.Y.Z` 只对比已安装版本，不请求网络或验证制品。
 
 **回滚**：使用已验证的旧维护版标签、制品和匹配的 checkout，保留状态卷。涉及数据格式时先核对向后兼容性或验证恢复流程，不覆盖升级后产生的新消息。Docker 版回到已验收的固定维护镜像摘要，不删除原卷。
