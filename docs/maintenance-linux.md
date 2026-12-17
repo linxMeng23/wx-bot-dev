@@ -44,3 +44,9 @@ node --experimental-transform-types scripts/bench-poll.mjs "$PWD" 1000 mixed "$b
 ```
 
 在相同主机、运行时和磁盘上各跑至少三次，对比 p50/p95/p99、峰值 RSS、claim 批耗时，并核对唯一事件数、顺序和 ACK。这里是 Node SQLite 适配器的合成批次（混合场景注入 200 ms 和 16 MiB），不含真实网络、加解密、Agent 执行或物理断电。首次媒体仍可能挡住同批文字；重放去重只省掉已知媒体的重复等待。
+
+## 6. 只读运维检查
+
+- `wx-bot media inspect --older-than-days 30 --max-entries 100000` 按文件修改时间统计逻辑字节，不读取正文或媒体、不对照引用，也不删除任何文件。结果不等于可回收空间；扫描不完整时不要用于清理决策。
+- `python3 scripts/smoke-installer-rollback.py .` 使用临时 HOME、固定版本的本地模拟制品和合成 SQLite 收件箱，验证升级和回滚不会覆盖状态。它不证明任意老版本对当前数据库的兼容性。
+- 内部 webhook 租约过期后的迟到结果不能改写下一次租约。公网 pull/ACK 的格式和行为不变；仍需接收方按事件 ID 去重，不能混跑会忽略新租约凭据的旧 webhook worker。
