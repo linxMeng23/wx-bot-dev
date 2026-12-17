@@ -132,3 +132,79 @@ test("non-2xx body is capped at ~2KB and quoted in the error", async () => {
     expect(e.message.length).toBeLessThan(e.body.length);
   }
 });
+
+for (const status of [204, 400, 503]) {
+  test(`late webhook HTTP ${status} cannot settle a newer claim`, async () => {
+    let now = 1_000_000;
+    const inbox = new Inbox(memorySql(), () => now);
+    inbox.add("a", "a:1", enc('{"event_id":"a:1"}'));
+    let finishOld!: (result: Response) => void;
+    const oldResponse = new Promise<Response>((resolve) => { finishOld = resolve; });
+    const warnings: string[] = [];
+    const old = deliverNext(inbox, "a", { url: "https://hook.example" }, {
+      now: () => now, leaseMs: 100, fetch: () => oldResponse, log: (line) => warnings.push(line),
+    });
+
+    now += 100;
+    const current = inbox.claimWebhook("a", 100);
+    expect(current?.attempts).toBe(2);
+    finishOld(new Response(null, { status }));
+    expect(await old).toBe("idle");
+    expect(warnings).toEqual(["webhook result ignored for a:1: lease no longer current"]);
+    expect(inbox.stats("a")).toEqual({ pending: 1, dead: 0 });
+    expect(inbox.nextReadyAt(["a"])).toBe(now + 100);
+    expect(inbox.settleWebhook(current!, { kind: "delivered" })).toBe(true);
+    expect(inbox.settleWebhook(current!, { kind: "delivered" })).toBe(false);
+  });
+}
+
+test("webhook receipt is not reusable after attempt reset or a switch to legacy pull", () => {
+  const now = 1_000_000;
+  const db = memorySql();
+  const inbox = new Inbox(db, () => now);
+  inbox.add("a", "a:1", enc('{"event_id":"a:1"}'));
+
+  const old = inbox.claimWebhook("a", 100)!;
+  inbox.dead(old.eventId, "operator action");
+  expect(inbox.requeueDead(["a"])).toBe(1);
+  const current = inbox.claimWebhook("a", 100)!;
+  expect(current.seq).toBe(old.seq);
+  expect(current.attempts).toBe(old.attempts);
+  expect(current.receipt).not.toBe(old.receipt);
+  expect(inbox.settleWebhook(old, { kind: "dead", reason: "stale" })).toBe(false);
+
+  inbox.dead(current.eventId, "operator action");
+  expect(inbox.requeueDead(["a"])).toBe(1);
+  const [pull] = inbox.claim(["a"], 1, 100);
+  expect(pull?.attempts).toBe(current.attempts);
+  expect(pull).not.toHaveProperty("receipt");
+  expect(inbox.settleWebhook(current, { kind: "delivered" })).toBe(false);
+  // The ID-only public acknowledgment intentionally retains its old behavior.
+  expect(inbox.ack(["a"], [pull!.eventId])).toBe(1);
+});
+
+test("existing queue schema opens unchanged and pruning removes obsolete receipts", () => {
+  const db = memorySql();
+  let now = 1_000_000;
+  const seed = new Inbox(db, () => now);
+  seed.add("a", "a:1", enc('{"event_id":"a:1"}'));
+  const columns = db.all("PRAGMA table_info(events)");
+  // This is the pre-upgrade DB layout: the events table was not altered.
+  db.run("DROP TABLE webhook_claims");
+
+  const upgraded = new Inbox(db, () => now);
+  expect(db.all("PRAGMA table_info(events)")).toEqual(columns);
+  const ev = upgraded.claimWebhook("a", 100)!;
+  now += 100;
+  // Expiry alone is enough to prohibit completion.
+  expect(upgraded.settleWebhook(ev, { kind: "retry", at: now + 100, reason: "late" })).toBe(false);
+  expect(upgraded.count(["a"])).toBe(1);
+  upgraded.prune(0);
+  expect(db.all("SELECT * FROM webhook_claims")).toEqual([]);
+  expect(upgraded.requeueDead(["a"])).toBe(1);
+
+  // The old receive/ACK queries still work against the same events relation.
+  const [legacy] = db.all<{ event_id: string }>("SELECT event_id FROM events WHERE state = 'pending'");
+  expect(legacy?.event_id).toBe(ev.eventId);
+  expect(upgraded.ack(["a"], [legacy!.event_id])).toBe(1);
+});

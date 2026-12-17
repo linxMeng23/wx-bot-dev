@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { defaultConfigPath } from "./config.ts";
+import { cmdMedia } from "./cmd/media.ts";
 import { cmdChatlog } from "./cmd/chatlog.ts";
 import { cmdHealth } from "./cmd/health.ts";
 import { cmdInbox } from "./cmd/inbox.ts";
@@ -32,6 +33,7 @@ Commands:
   send              Send a message (see wx-bot send -h)
   inbox             Claim / ack pull events, or requeue dead ones (see wx-bot inbox)
   chatlog           Query recorded chats (see wx-bot chatlog)
+  media inspect     Report media ages and logical bytes (read-only)
   status            Show per-binding login / poll / delivery / inbox state
   health            Exit 1 with a hint if a binding cannot receive messages
   update            Upgrade to the latest release (see wx-bot update -h)
@@ -77,6 +79,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdStatus(path, rest);
     case "inbox":
       return cmdInbox(path, rest);
+    case "media":
+      return cmdMedia(path, rest);
     case "chatlog":
       return cmdChatlog(path, rest);
     case "health":

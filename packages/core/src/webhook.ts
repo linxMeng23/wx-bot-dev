@@ -1,6 +1,6 @@
 import type { FetchLike } from "./client.ts";
 import { bytes, toHex } from "./crypto.ts";
-import type { Inbox, QueuedEvent } from "./inbox.ts";
+import type { Inbox, WebhookLease } from "./inbox.ts";
 
 export interface WebhookConfig {
   url: string;
@@ -117,32 +117,35 @@ export async function deliverNext(
   cfg: WebhookConfig,
   opts: { fetch?: FetchLike; leaseMs?: number; now?: () => number; log?: (msg: string) => void } = {},
 ): Promise<DeliveryOutcome> {
-  const [ev] = inbox.claim([binding], 1, opts.leaseMs ?? 2 * 60_000);
+  const ev = inbox.claimWebhook(binding, opts.leaseMs ?? 2 * 60_000);
   if (!ev) return "idle";
   return deliverEvent(inbox, ev, cfg, opts);
 }
 
 export async function deliverEvent(
   inbox: Inbox,
-  ev: QueuedEvent,
+  ev: WebhookLease,
   cfg: WebhookConfig,
   opts: { fetch?: FetchLike; now?: () => number; log?: (msg: string) => void } = {},
 ): Promise<DeliveryOutcome> {
   const now = opts.now ?? Date.now;
+  const stale = () => {
+    opts.log?.(`webhook result ignored for ${ev.eventId}: lease no longer current`);
+    return "idle" as const;
+  };
   try {
     await postWebhook(cfg, ev.payload, opts.fetch);
-    inbox.ack([], [ev.eventId]);
-    return "delivered";
   } catch (err) {
     const reason = (err as Error).message;
     if (isPermanent(err)) {
+      if (!inbox.settleWebhook(ev, { kind: "dead", reason })) return stale();
       opts.log?.(`webhook rejected ${ev.eventId}; giving up: ${reason}`);
-      inbox.dead(ev.eventId, reason);
       return "dead";
     }
     const delay = retryBackoffMs(ev.attempts, err);
+    if (!inbox.settleWebhook(ev, { kind: "retry", reason, at: now() + delay })) return stale();
     opts.log?.(`webhook delivery of ${ev.eventId} failed (attempt ${ev.attempts}); retry in ${delay / 1000}s: ${reason}`);
-    inbox.retry(ev.eventId, reason, now() + delay);
     return "retry";
   }
+  return inbox.settleWebhook(ev, { kind: "delivered" }) ? "delivered" : stale();
 }

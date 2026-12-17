@@ -31,6 +31,9 @@ const SCHEMA = [
 	done_at     INTEGER NOT NULL DEFAULT 0
 )`,
   `CREATE INDEX IF NOT EXISTS events_ready ON events (state, binding, seq)`,
+  // Side table keeps the shared events schema backward compatible. A separate
+  // receipt avoids reusing an attempt after an operator requeues a dead row.
+  `CREATE TABLE IF NOT EXISTS webhook_claims (seq INTEGER PRIMARY KEY, receipt TEXT NOT NULL)`,
 ];
 
 export interface QueuedEvent {
@@ -43,6 +46,16 @@ export interface QueuedEvent {
   attempts: number;
   lastError: string;
 }
+
+export interface WebhookLease extends QueuedEvent {
+  /** Internal only; never included in a webhook POST or a public pull response. */
+  receipt: string;
+}
+
+type WebhookSettlement =
+  | { kind: "delivered" }
+  | { kind: "retry"; reason: string; at: number }
+  | { kind: "dead"; reason: string };
 
 export interface InboxCounts {
   pending: number;
@@ -110,6 +123,26 @@ export class Inbox {
 
   /** Lease up to limit ready events of bindings, oldest first. */
   claim(bindings: string[], limit: number, leaseMs: number): QueuedEvent[] {
+    return this.claimRows(bindings, limit, leaseMs, (ev) => {
+      this.sql.run("DELETE FROM webhook_claims WHERE seq = ?", ev.seq);
+      return ev;
+    });
+  }
+
+  /** Claims one webhook event with a fresh receipt in the same transaction. */
+  claimWebhook(binding: string, leaseMs: number): WebhookLease | undefined {
+    return this.claimRows([binding], 1, leaseMs, (ev) => {
+      const receipt = crypto.randomUUID();
+      this.sql.run(
+        `INSERT INTO webhook_claims (seq, receipt) VALUES (?, ?)
+         ON CONFLICT (seq) DO UPDATE SET receipt = excluded.receipt`,
+        ev.seq, receipt,
+      );
+      return { ...ev, receipt };
+    })[0];
+  }
+
+  private claimRows<T>(bindings: string[], limit: number, leaseMs: number, stamp: (ev: QueuedEvent) => T): T[] {
     if (bindings.length === 0 || limit <= 0) return [];
     return this.sql.transaction(() => {
       const now = this.now();
@@ -123,18 +156,39 @@ export class Inbox {
         ...bindings,
         limit,
       );
-      for (const r of rows) {
+      return rows.map((r) => {
         this.sql.run(`UPDATE events SET lease_until = ?, attempts = attempts + 1 WHERE seq = ?`, now + leaseMs, r.seq);
-      }
-      return rows.map((r) => ({
-        seq: r.seq,
-        eventId: r.event_id,
-        binding: r.binding,
-        payload: toBytes(r.payload),
-        createdAt: r.created_at,
-        attempts: r.attempts + 1,
-        lastError: r.last_error,
-      }));
+        return stamp({
+          seq: r.seq,
+          eventId: r.event_id,
+          binding: r.binding,
+          payload: toBytes(r.payload),
+          createdAt: r.created_at,
+          attempts: r.attempts + 1,
+          lastError: r.last_error,
+        });
+      });
+    });
+  }
+
+  /** Settle only the live owner of this webhook claim, not a newer attempt. */
+  settleWebhook(lease: WebhookLease, outcome: WebhookSettlement): boolean {
+    return this.sql.transaction(() => {
+      const now = this.now();
+      const set = outcome.kind === "retry" ? "next_at = ?, last_error = ?" :
+        outcome.kind === "dead" ? "state = ?, done_at = ?, last_error = ?" :
+          "state = ?, done_at = ?";
+      const values: SqlValue[] = outcome.kind === "retry" ? [outcome.at, outcome.reason] :
+        outcome.kind === "dead" ? [STATE_DEAD, now, outcome.reason] : [STATE_DONE, now];
+      const { changes } = this.sql.run(
+        `UPDATE events SET lease_until = 0, ${set}
+         WHERE seq = ? AND event_id = ? AND binding = ? AND state = ? AND lease_until > ?
+         AND EXISTS (SELECT 1 FROM webhook_claims WHERE seq = ? AND receipt = ?)`,
+        ...values, lease.seq, lease.eventId, lease.binding, STATE_PENDING, now, lease.seq, lease.receipt,
+      );
+      if (changes === 0) return false;
+      this.sql.run("DELETE FROM webhook_claims WHERE seq = ?", lease.seq);
+      return true;
     });
   }
 
@@ -255,6 +309,12 @@ export class Inbox {
       STATE_DEAD,
       cutoff,
     ).changes;
+    this.sql.run(
+      `DELETE FROM webhook_claims WHERE NOT EXISTS (
+        SELECT 1 FROM events WHERE events.seq = webhook_claims.seq AND state = ? AND lease_until > ?
+      )`,
+      STATE_PENDING, now,
+    );
     return { expired, deleted };
   }
 
