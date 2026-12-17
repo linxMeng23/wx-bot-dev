@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { judge } from "../src/cmd/health.ts";
+import { classifyRecovery, judge } from "../src/cmd/health.ts";
 import type { BindingStatus } from "../src/cmd/status.ts";
 import { HealthWriter, pollStatus, proxyFromEnv, readHealth, type PollStatus } from "../src/health.ts";
 
@@ -75,4 +75,16 @@ test("judge --liveness only flags a stopped or stuck run", () => {
   expect(judge(st({ state: "ok" }, { expired: true }), 120_000, "", true).ok).toBe(true);
   expect(judge(st({ state: "not_running" }), 120_000, "", true).ok).toBe(false);
   expect(judge(st({ state: "stalled", for_ms: 400_000 }), 120_000, "", true).ok).toBe(false);
+});
+
+test("supervisor readiness separates connection wait, stopped poller and login", () => {
+  expect(classifyRecovery([st({ state: "ok" })])).toEqual({ status: "ready", code: 0 });
+  expect(classifyRecovery([st({ state: "starting" })])).toEqual({ status: "starting", code: 3 });
+  expect(classifyRecovery([st(failing("proxy-credentials-must-not-be-copied"))])).toEqual({ status: "failing", code: 3 });
+  expect(classifyRecovery([st({ state: "stalled", pid: 41 })], 42)).toEqual({ status: "not_running", code: 5 });
+  expect(classifyRecovery([st({ state: "stalled", pid: 42 })], 42)).toEqual({ status: "stalled", code: 4 });
+  expect(classifyRecovery([st({ state: "stalled" })])).toEqual({ status: "stalled", code: 4 });
+  expect(classifyRecovery([st({ state: "stalled" }), st({ state: "not_running" })])).toEqual({ status: "not_running", code: 5 });
+  expect(classifyRecovery([st({ state: "stalled" }), st({ state: "not_running" }, { expired: true })])).toEqual({ status: "login_expired", code: 6 });
+  expect(classifyRecovery([st({ state: "not_running" }, { logged_in: false })])).toEqual({ status: "login_required", code: 6 });
 });

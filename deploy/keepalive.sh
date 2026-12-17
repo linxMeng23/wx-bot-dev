@@ -1,89 +1,74 @@
 #!/bin/sh
-# wx-bot keepalive for agents without a hook system (e.g. a Grok Bot routine
-# scheduled every 10 minutes). Cloud computers may reboot or be restored, and
-# a user systemd service does not always come back on its own.
-#
-# Prints exactly one line:
-#   ok                      wx-bot is running and receiving
-#   restarted: <how>        wx-bot was down and has been started again
-#   NEED_USER: <reason>     cannot fix it alone; tell the user
-# Only NEED_USER needs a message to the user.
-#
-# Restart order when wx-bot run is down:
-#   1. systemctl --user restart wx-bot, if a user unit exists
-#   2. sudo -n systemctl restart wx-bot, if a system unit exists (/etc)
-#   3. pkill + setsid nohup wx-bot run (sudo -n never prompts; failure falls here)
+# Periodic health check. The chosen supervisor, not this script, owns boot/start.
+# Set WXBOT_SUPERVISOR=systemd-user or systemd-system to permit a stalled active
+# unit to be restarted. With no selection, operate in observe-only mode.
 set -u
 WXBOT="${WXBOT:-$HOME/.local/bin/wx-bot}"
 ENVFILE="${HOME}/.config/wx-bot/env"
-LOG="${HOME}/.local/state/wx-bot/run.log"
-INSTALL_URL="https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh"
+OWNER="${WXBOT_SUPERVISOR:-observe}"
 
-# The config may reference env: variables (e.g. WXBOT_WEBHOOK_KEY) that only
-# the env file sets; every wx-bot command below needs them to load the config.
+need_user() { printf 'NEED_USER: %s\n' "$1"; exit 1; }
+pending() { printf 'pending: %s\n' "$1"; exit 0; }
+
+# The config may reference variables from the installation's trusted env file.
 if [ -f "$ENVFILE" ]; then
 	set -a
 	. "$ENVFILE"
 	set +a
 fi
 
-if [ ! -x "$WXBOT" ]; then
-	if ! curl -fsSL "$INSTALL_URL" | bash >/dev/null 2>&1 || [ ! -x "$WXBOT" ]; then
-		echo "NEED_USER: wx-bot 程序不见了，自动重装失败（${INSTALL_URL}）"
-		exit 1
-	fi
-fi
+case "$OWNER" in
+	observe|systemd-user|systemd-system) ;;
+	*) need_user "未知的 WXBOT_SUPERVISOR；请选择 observe、systemd-user 或 systemd-system。" ;;
+esac
 
-live="$("$WXBOT" health --liveness 2>&1)"
-live_rc=$?
-how=""
-if [ "$live_rc" -ne 0 ]; then
-	# Restart only when wx-bot run is really down. Any other failure (bad
-	# config, missing env var) would kill a working process; report it instead.
-	case "$live" in
-	*"is not running"* | *stalled*) ;;
-	*)
-		echo "NEED_USER: wx-bot health 无法运行：$(printf '%s' "$live" | head -1)"
-		exit 1
-		;;
+[ -x "$WXBOT" ] || need_user "wx-bot 程序不存在或不可执行；请用本项目固定版本重新安装。"
+
+health() { "$WXBOT" health --recovery-check "$@" 2>/dev/null; }
+manager() {
+	if [ "$OWNER" = systemd-user ]; then systemctl --user "$@"
+	else systemctl "$@"
+	fi
+}
+check() {
+	state="$(health "$@")"
+	rc=$?
+	case "$rc:$state" in
+		0:ready) echo "ok"; exit 0 ;;
+		3:starting|3:failing) pending "等待微信轮询成功（$state）。" ;;
+		5:not_running) need_user "未检测到轮询；检查服务状态。保活不会启动已停止的服务。" ;;
+		6:login_expired|6:login_required) need_user "登录无效；请本人重新扫码，然后重启服务。" ;;
+		4:stalled) ;;
+		*) need_user "健康检查不可用；请检查配置和 wx-bot 版本。" ;;
 	esac
-	# Prefer the service manager; fall back to a detached process with the env file.
-	# /run/systemd/system exists only when this machine was booted with systemd.
-	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
-		systemctl --user cat wx-bot >/dev/null 2>&1 &&
-		systemctl --user restart wx-bot >/dev/null 2>&1; then
-		how="systemctl --user restart wx-bot"
-	elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
-		systemctl cat wx-bot >/dev/null 2>&1; then
-		if [ "$(id -u)" -eq 0 ] && systemctl restart wx-bot >/dev/null 2>&1; then
-			how="systemctl restart wx-bot"
-		elif sudo -n systemctl restart wx-bot >/dev/null 2>&1; then
-			how="sudo -n systemctl restart wx-bot"
-		fi
-	fi
-	if [ -z "$how" ]; then
-		pkill -f "wx-bot.* run$" 2>/dev/null
-		mkdir -p "$(dirname "$LOG")"
-		(
-			if command -v setsid >/dev/null 2>&1; then
-				setsid nohup "$WXBOT" run >>"$LOG" 2>&1 </dev/null &
-			else
-				nohup "$WXBOT" run >>"$LOG" 2>&1 </dev/null &
-			fi
-		)
-		how="nohup wx-bot run (log: ${LOG})"
-	fi
-	sleep 15
-	if ! "$WXBOT" health --liveness >/dev/null 2>&1; then
-		echo "NEED_USER: wx-bot 启动失败（${how}）：$("$WXBOT" health 2>&1 | head -1)"
-		exit 1
-	fi
-fi
-
-# Running. Problems a restart cannot fix (expired login, proxy) need the user.
-if out="$("$WXBOT" health 2>&1)"; then
-	if [ -n "$how" ]; then echo "restarted: $how"; else echo "ok"; fi
-else
-	echo "NEED_USER: $out"
-	exit 1
-fi
+}
+check
+[ "$OWNER" != observe ] || need_user "轮询已卡住；请检查已配置的服务。"
+command -v flock >/dev/null 2>&1 || need_user "未找到 flock；不执行并发不安全的重启。"
+command -v systemctl >/dev/null 2>&1 || need_user "无法访问 systemd；不会另起备用进程。"
+umask 077
+LOCK_DIR="${HOME}/.local/state/wx-bot"
+mkdir -p "$LOCK_DIR" || need_user "无法创建保活锁目录。"
+# Explicit subshell: a failed fd redirection can terminate POSIX shells before
+# running a command. The outer status turns all failures into fixed text.
+(
+	flock -n -E 75 9 || exit "$?"
+	check
+	# try-restart is intentionally a no-op for inactive services, including a
+	# deliberate stop that lands between the check and the manager request.
+	manager --quiet is-active wx-bot.service || exit 76
+	pid="$(manager show --property=MainPID --value wx-bot.service)" || exit 76
+	case "$pid" in
+		""|0|*[!0-9]*) exit 76 ;;
+	esac
+	check --expected-pid "$pid"
+	manager try-restart wx-bot.service >/dev/null 2>&1 || exit 77
+	printf 'pending: %s 已处理重启请求；尚未验证服务重启或微信轮询。\n' "$OWNER"
+) 9>"$LOCK_DIR/keepalive.lock" 2>/dev/null
+case "$?" in
+	0) ;;
+	75) pending "另一次保活检查正在处理。" ;;
+	76) need_user "选定服务未运行；不会自动启动或切换管理器。" ;;
+	77) need_user "选定服务无法重启；不会切换管理器或另起进程。" ;;
+	*) need_user "保活锁或健康检查失败。" ;;
+esac

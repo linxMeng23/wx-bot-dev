@@ -108,6 +108,8 @@ export type PollState = "ok" | "starting" | "failing" | "stalled" | "not_running
 
 export interface PollStatus {
   state: PollState;
+  /** PID associated with the poller heartbeat, when alive. */
+  pid?: number;
   /** ms since the last successful poll (ok) or since failures began (failing). */
   for_ms?: number;
   failures?: number;
@@ -117,13 +119,13 @@ export interface PollStatus {
 
 export function pollStatus(h: HealthFile | undefined, now = Date.now(), alive = pidAlive): PollStatus {
   if (!h || !alive(h.pid)) return { state: "not_running" };
-  const proxy = h.proxy;
-  if (now - Date.parse(h.updated_at) > STALE_MS) return { state: "stalled", for_ms: now - Date.parse(h.updated_at), proxy };
+  const { pid, proxy } = h;
+  if (now - Date.parse(h.updated_at) > STALE_MS) return { state: "stalled", pid, for_ms: now - Date.parse(h.updated_at), proxy };
   if (h.failures > 0) {
-    return { state: "failing", for_ms: now - Date.parse(h.failing_since ?? h.updated_at), failures: h.failures, error: h.last_error, proxy };
+    return { state: "failing", pid, for_ms: now - Date.parse(h.failing_since ?? h.updated_at), failures: h.failures, error: h.last_error, proxy };
   }
-  if (!h.last_ok_at) return { state: "starting", proxy };
-  return { state: "ok", for_ms: now - Date.parse(h.last_ok_at), proxy };
+  if (!h.last_ok_at) return { state: "starting", pid, proxy };
+  return { state: "ok", pid, for_ms: now - Date.parse(h.last_ok_at), proxy };
 }
 
 /** "3m12s", "45s". */
