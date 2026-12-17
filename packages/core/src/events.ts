@@ -52,6 +52,11 @@ export function replyHint(binding: string, wxid: string): string {
   return `wx-bot send --binding ${binding} --to ${wxid} --text - <<'EOF'\n<reply>\nEOF`;
 }
 
+/** Stable inbox key for an incoming message. */
+export function messageEventId(binding: string, messageId: string): string {
+  return `${binding}:${messageId}`;
+}
+
 /** Build the event for one message, downloading media into sink. */
 export async function buildEvent(
   binding: string,
@@ -118,7 +123,7 @@ export async function buildEvent(
   // Literal key order is the documented (and Go-encoded) order.
   return {
     schema: EVENT_SCHEMA,
-    event_id: `${binding}:${msgid}`,
+    event_id: messageEventId(binding, msgid),
     binding,
     kind: "message",
     message_id: msgid,

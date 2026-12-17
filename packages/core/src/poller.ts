@@ -1,7 +1,7 @@
 import type { IlinkClient } from "./client.ts";
-import { buildEvent, encodeEvent, type MediaSink, type WxEvent } from "./events.ts";
+import { buildEvent, encodeEvent, messageEventId, type MediaSink, type WxEvent } from "./events.ts";
 import type { Inbox } from "./inbox.ts";
-import { ERR_CODE_EXPIRED, type IncomingMessage } from "./types.ts";
+import { ERR_CODE_EXPIRED, ItemType, type IncomingMessage } from "./types.ts";
 
 /** Per-binding persisted state the poller needs. */
 export interface PollerStore {
@@ -180,6 +180,15 @@ export class Poller {
       }
       o.client.contextTokens.set(wxid, msg.context_token);
     }
+    // Check for an already-queued attachment before doing external media work.
+    // The unique insert remains authoritative if an event arrives after this check.
+    const hasAttachment = Array.isArray(msg.item_list) && msg.item_list.some((item) =>
+      (item.type === ItemType.Image && !!item.image_item) ||
+      (item.type === ItemType.Voice && !!item.voice_item && !item.voice_item.text) ||
+      (item.type === ItemType.File && !!item.file_item) ||
+      (item.type === ItemType.Video && !!item.video_item)
+    );
+    if (hasAttachment && o.inbox.hasEvent(messageEventId(o.binding, String(msg.message_id)))) return;
     const ev = await buildEvent(o.binding, msg, o.client, o.media, (m) => this.log("warn", m));
     if (!o.inbox.add(o.binding, ev.event_id, encodeEvent(ev))) return;
     try {

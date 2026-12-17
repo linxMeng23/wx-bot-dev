@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SendRequest, WxEvent } from "@wx-bot/core";
@@ -10,6 +10,8 @@ import {
   fromInbound,
   fromOutbound,
   localDay,
+  MAX_CHATLOG_LINE_BYTES,
+  queryChatlog,
   pruneChatlog,
   recordChatlog,
   recordInbound,
@@ -196,4 +198,66 @@ test("prune is a no-op when the chatlog directory is missing", () => {
   mkdirSync(join(dir, "other"));
   pruneChatlog(cfg(dir, 7));
   expect(existsSync(join(dir, "chatlog"))).toBe(false);
+});
+
+test("query retains the newest K in timestamp order and preserves ties across files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wxcl-heap-"));
+  try {
+    const c = cfg(dir, 7);
+    const base = new Date(2026, 9, 23, 12).getTime();
+    const make = (binding: string, ts: number, text: string, wxid = "w"): ChatlogRecord =>
+      ({ ts, dir: "in", binding, wxid, text });
+    const first = [
+      make("a", base + 10, "tie-1"),
+      make("a", base + 12, "highest"),
+      make("a", base + 10, "tie-2"),
+      ...Array.from({ length: 2_000 }, (_, i) => make("a", base - (i % 70), "older-" + i)),
+    ];
+    const second = [
+      make("z", base + 10, "tie-3"),
+      make("z", base + 11, "other-peer", "different"),
+      make("z", base + 1, "earlier"),
+    ];
+    for (const [binding, rows] of [["a", first], ["z", second]] as const) {
+      const path = chatlogPath(c, binding, base);
+      mkdirSync(join(dir, "chatlog", binding), { recursive: true });
+      writeFileSync(path, rows.map(encodeChatlog).join(""));
+    }
+    const q = { sinceMs: base - 1_000, untilMs: base + 20, with: "w", limit: 3 };
+    expect(queryChatlog(c, q).map((r) => r.text)).toEqual(["tie-2", "tie-3", "highest"]);
+    expect(queryChatlog(c, { ...q, binding: "a" }).map((r) => r.text)).toEqual(["tie-1", "tie-2", "highest"]);
+    expect(queryChatlog(c, { ...q, limit: 0 })).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("query accepts complete lines at cap, skips overlong and malformed records, and keeps UTF-8 across reads", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wxcl-lines-"));
+  try {
+    const c = cfg(dir, 7);
+    const base = new Date(2026, 9, 23, 12).getTime();
+    const row = (ts: number, text: string) => JSON.stringify({ ts, dir: "in", binding: "a", wxid: "w", text });
+    const pre = Buffer.byteLength(row(base, ""));
+    const first = row(base, "a".repeat(65_535 - pre + 2) + "微信🙂");
+    // The first multi-byte character starts at byte 65,535 (zero-based).
+    const bytes = Buffer.from(first);
+    expect(bytes.subarray(65_535, 65_538).toString("utf8")).toBe("微");
+    const atCapText = "x".repeat(MAX_CHATLOG_LINE_BYTES - pre);
+    const atCap = row(base + 1, atCapText);
+    const over = row(base + 2, atCapText + "!");
+    expect(Buffer.byteLength(atCap)).toBe(MAX_CHATLOG_LINE_BYTES);
+    expect(Buffer.byteLength(over)).toBe(MAX_CHATLOG_LINE_BYTES + 1);
+    mkdirSync(join(dir, "chatlog", "a"), { recursive: true });
+    writeFileSync(chatlogPath(c, "a", base), [
+      first + "\r\n", "not-json\n", atCap + "\n", over + "\n", row(base + 3, "after"),
+    ].join(""));
+    const results = queryChatlog(c, { sinceMs: base, untilMs: base + 3, limit: 20 });
+    expect(results.map((r) => r.ts)).toEqual([base, base + 1, base + 3]);
+    expect(results[0]?.text?.endsWith("微信🙂")).toBe(true);
+    expect(results[1]?.text?.length).toBe(atCapText.length);
+    expect(results[2]?.text).toBe("after");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
