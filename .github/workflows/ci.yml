@@ -38,3 +38,4 @@ jobs:
           load: true
           tags: wx-bot:ci
       - run: docker run --rm wx-bot:ci version && docker run --rm --entrypoint id wx-bot:ci
+      - run: python3 scripts/smoke-docker-recovery.py
