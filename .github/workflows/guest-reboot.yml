@@ -6,21 +6,42 @@ on:
       - '.github/workflows/guest-reboot.yml'
       - 'scripts/smoke-guest-reboot.py'
       - 'scripts/guest-reboot-fixture.py'
+      - 'scripts/guest_cloud_init_diagnostics.py'
       - 'adapters/muse/wx-bot.service'
 permissions:
   contents: read
 jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf cloud-image-utils e2fsprogs
+      - name: Boot minimal NoCloud guest
+        run: python3 scripts/smoke-guest-reboot.py --probe-only
   reboot:
+    needs: probe
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Require NoCloud probe success
+        if: ${{ always() && needs.probe.result != 'success' }}
+        run: |
+          echo 'The NoCloud probe did not pass; the full guest reboot was not attempted.'
+          exit 1
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun build packages/cli/src/main.ts --compile --outfile "$RUNNER_TEMP/wx-guest-binary"
+      - name: Compile guest binary
+        run: |
+          bun build packages/cli/src/main.ts --compile --outfile "$RUNNER_TEMP/wx-guest-binary"
+          stat -c 'Guest executable: %s bytes' "$RUNNER_TEMP/wx-guest-binary"
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf cloud-image-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf cloud-image-utils e2fsprogs genisoimage
       - run: python3 scripts/smoke-guest-reboot.py "$RUNNER_TEMP/wx-guest-binary" adapters/muse/wx-bot.service
