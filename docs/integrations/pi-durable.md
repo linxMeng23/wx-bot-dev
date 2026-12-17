@@ -4,10 +4,10 @@ Pi Durable 通过 **webhook** 接收微信消息，通过本地 `POST /v1/send` 
 
 ## 1. 镜像
 
-使用官方镜像，不需要自己克隆源码或打补丁：
+使用运营方授权且已验证的维护版镜像摘要；如尚无维护版镜像，从指定 checkout 构建后验证，不回退到原上游。先设置必填变量 `WXBOT_IMAGE`，例如：
 
 ```
-ghcr.io/lawrencewzen/wx-bot:<版本>      # 例如 0.4.4；也有 0.4 和 latest
+WXBOT_IMAGE=ghcr.io/linxmeng23/wx-bot-dev@sha256:<已验证摘要>
 ```
 
 镜像支持 `linux/amd64`、`linux/arm64`，以非 root 用户 `bot` 运行，`/state` 和 `/media` 为数据卷。配置文件挂载到 `/etc/wx-bot/config.json`。
@@ -50,7 +50,7 @@ services:
 
   wx-bot:
     profiles: ["wechat"]
-    image: ghcr.io/lawrencewzen/wx-bot:0.4.4
+    image: ${WXBOT_IMAGE:?设置已验证的维护版镜像摘要}
     restart: unless-stopped
     env_file: .env
     depends_on:
@@ -107,7 +107,7 @@ v0.3.0 起，`deploy/wechat/patch_upstream.py` 里的修改都已在上游：
 
 迁移步骤：
 
-1. compose 里 `wx-bot` 服务改用 `image: ghcr.io/lawrencewzen/wx-bot:0.4.4`，删除 `build`。
+1. compose 里 `wx-bot` 服务改用 `image: ${WXBOT_IMAGE:?设置已验证的维护版镜像摘要}`，删除 `build`。
 2. 配置文件改为挂载（见第 3 节）。
 3. 删除 `deploy/wechat/Dockerfile` 和 `deploy/wechat/patch_upstream.py`。
 4. 现有 `wx-bot-state` 卷可直接沿用，登录状态和游标不丢；`inbox.db` 首次启动时自动创建。若容器内无法写入 `/state`，检查卷内文件属主是否与镜像中的 `bot` 用户一致。

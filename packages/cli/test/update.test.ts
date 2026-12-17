@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assetName, compareSemver, keepaliveFor, parseSemver } from "../src/cmd/update.ts";
+import { assetChecksum, assetName, cmdUpdate, compareSemver, keepaliveFor, parseSemver, releaseBase } from "../src/cmd/update.ts";
 
 test("semver", () => {
   expect(parseSemver("v0.4.1")).toEqual([0, 4, 1]);
@@ -20,4 +20,25 @@ test("asset names match release files", () => {
 test("keepalive default binary path follows the install location", () => {
   const script = 'WXBOT="${WXBOT:-$HOME/.local/bin/wx-bot}"\n';
   expect(keepaliveFor(script, "/usr/local/bin/wx-bot")).toBe('WXBOT="${WXBOT:-/usr/local/bin/wx-bot}"\n');
+});
+
+test("release source is explicit and has no credentials or URL decorations", () => {
+  expect(releaseBase("https://maint.example/releases/")).toBe("https://maint.example/releases");
+  for (const input of [undefined, "http://maint.example/releases", "https://user:pass@maint.example/releases", "https://maint.example/releases?key=x", "https://maint.example/releases#tag"]) {
+    expect(() => releaseBase(input)).toThrow();
+  }
+});
+
+test("checksums only accept exactly one valid row for the requested asset", () => {
+  const hash = "aB".repeat(32);
+  expect(assetChecksum(hash + " *wx-bot-keepalive\n", "wx-bot-keepalive")).toBe(hash.toLowerCase());
+  for (const sum of ["", hash + "  unrelated", "abc  wx-bot-keepalive", (hash + "  wx-bot-keepalive\n").repeat(2)]) {
+    expect(() => assetChecksum(sum, "wx-bot-keepalive")).toThrow();
+  }
+});
+
+test("update requires a pin and a pinned --check compares versions offline", async () => {
+  expect(await cmdUpdate("v0.4.6", ["--check"])).toBe(2);
+  expect(await cmdUpdate("v0.4.6", ["--check", "--version", "../latest"])).toBe(2);
+  expect(await cmdUpdate("v0.4.6", ["--check", "--version", "v0.4.7"])).toBe(0);
 });

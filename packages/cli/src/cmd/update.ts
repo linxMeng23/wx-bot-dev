@@ -5,17 +5,18 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FlagError, parseFlags, usageLines } from "../flags.ts";
 
-const RELEASES = process.env.WXBOT_RELEASE_BASE ?? "https://github.com/lawrencewzen/wx-bot/releases";
+
 
 const SPEC = {
-  check: { type: "bool", usage: "only report whether a newer release exists" },
-  version: { type: "string", usage: "install this release tag (e.g. v0.4.0) instead of the latest; also for rollback", default: "" },
+  check: { type: "bool", usage: "compare the pinned release tag with the installed version" },
+  version: { type: "string", usage: "required pinned release tag (e.g. v0.4.0); also for rollback", default: "" },
   "no-restart": { type: "bool", usage: "do not restart a running wx-bot service" },
 } as const;
 
-const USAGE = `usage: wx-bot update [--check] [--version vX.Y.Z] [--no-restart]
+const USAGE = `usage: wx-bot update --version vX.Y.Z [--check] [--no-restart]
 
-Downloads the release for this platform, verifies its sha256, replaces this
+Downloads from the explicitly configured WXBOT_RELEASE_BASE HTTPS mirror,
+verifies the pinned release checksums and replaces this
 binary and restarts a running wx-bot service. Config, login state and inbox
 are kept.
 ${usageLines(SPEC)}`;
@@ -51,18 +52,27 @@ function isCompiled(): boolean {
   return Bun.main.startsWith("/$bunfs/");
 }
 
-/** Resolve "latest" via the releases/latest redirect (no API token or rate limit). */
-async function latestTag(): Promise<string> {
-  const resp = await fetch(`${RELEASES}/latest`, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
-  await resp.body?.cancel();
-  const loc = resp.headers.get("location") ?? "";
-  const tag = /\/tag\/([^/?#]+)/.exec(loc)?.[1];
-  if (!tag) throw new Error(`cannot determine the latest release (HTTP ${resp.status})`);
-  return decodeURIComponent(tag);
+export function releaseBase(value: string | undefined): string {
+  if (!value) throw new Error("no release source configured; use a checked local artifact with install.sh or set WXBOT_RELEASE_BASE");
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("WXBOT_RELEASE_BASE must be an HTTPS release base URL"); }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error("WXBOT_RELEASE_BASE must be an HTTPS release base URL without credentials, query, or fragment");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+export function assetChecksum(sums: string, asset: string): string {
+  const rows = sums.split("\n").map((line) => line.trim().split(/\s+/))
+    .filter(([, filename]) => filename?.replace(/^\*/, "") === asset);
+  if (rows.length !== 1 || rows[0]?.length !== 2 || !/^[a-f\d]{64}$/i.test(rows[0][0] ?? "")) {
+    throw new Error(`checksums.txt must have exactly one valid entry for ${asset}`);
+  }
+  return rows[0][0]!.toLowerCase();
 }
 
 async function download(url: string): Promise<Uint8Array> {
-  const resp = await fetch(url, { signal: AbortSignal.timeout(10 * 60_000) });
+  const resp = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(10 * 60_000) });
   if (!resp.ok) throw new Error(`download ${url}: HTTP ${resp.status}`);
   return new Uint8Array(await resp.arrayBuffer());
 }
@@ -74,21 +84,16 @@ export function keepaliveFor(script: string, binary: string): string {
   return script.replace("$HOME/.local/bin/wx-bot", binary);
 }
 
-/**
- * Install or refresh wx-bot-keepalive next to the binary from the same
- * release. Releases before v0.4.6 do not ship it; that is not an error.
- */
-async function refreshKeepalive(base: string, sums: string, binary: string): Promise<string> {
-  const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find((f) => f[1] === KEEPALIVE_ASSET)?.[0];
-  if (!want) return "";
-  const data = await download(`${base}/${KEEPALIVE_ASSET}`);
-  const got = createHash("sha256").update(data).digest("hex");
-  if (got !== want) throw new Error(`sha256 mismatch for ${KEEPALIVE_ASSET}`);
+function writeKeepalive(script: string, binary: string): string {
   const dest = join(dirname(binary), KEEPALIVE_ASSET);
   const tmp = `${dest}.new.${process.pid}`;
-  writeFileSync(tmp, keepaliveFor(new TextDecoder().decode(data), binary), { mode: 0o755 });
-  chmodSync(tmp, 0o755);
-  renameSync(tmp, dest);
+  try {
+    writeFileSync(tmp, keepaliveFor(script, binary), { mode: 0o755 });
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, dest);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return dest;
 }
 
@@ -131,25 +136,20 @@ export async function cmdUpdate(current: string, args: string[]): Promise<number
     return 2;
   }
 
-  let tag: string;
-  try {
-    tag = v.version || (await latestTag());
-  } catch (err) {
-    return console.error(`wx-bot update: ${(err as Error).message}`), 1;
+  const tag = v.version;
+  if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
+    return console.error("wx-bot update: --version vX.Y.Z is required"), 2;
   }
-  const cur = parseSemver(current);
-  const next = parseSemver(tag);
-  const cmp = cur && next ? compareSemver(next, cur) : tag === current ? 0 : 1;
-
   if (v.check) {
-    if (cmp > 0) console.log(`update available: ${current} -> ${tag}\nrun: wx-bot update`);
-    else console.log(`wx-bot ${current} is up to date (latest release: ${tag})`);
+    const cur = parseSemver(current);
+    const pinned = parseSemver(tag)!;
+    const relation = cur ? Math.sign(compareSemver(pinned, cur)) : tag === current ? 0 : null;
+    console.log(`installed: ${current}; requested: ${tag}${relation === null ? "" : relation > 0 ? " (newer)" : relation < 0 ? " (older)" : " (same)"}; artifacts not checked`);
     return 0;
   }
-  if (!v.version && cmp <= 0) {
-    console.log(`wx-bot ${current} is up to date (latest release: ${tag})`);
-    return 0;
-  }
+  let releases: string;
+  try { releases = releaseBase(process.env.WXBOT_RELEASE_BASE); }
+  catch (err) { return console.error(`wx-bot update: ${(err as Error).message}`), 1; }
   if (!isCompiled()) {
     console.error("wx-bot update: this is not an installed wx-bot binary (running from source?); use install.sh instead");
     return 1;
@@ -157,17 +157,22 @@ export async function cmdUpdate(current: string, args: string[]): Promise<number
 
   const target = process.execPath;
   const asset = assetName();
-  const base = `${RELEASES}/download/${encodeURIComponent(tag)}`;
+  const base = `${releases}/download/${encodeURIComponent(tag)}`;
   console.log(`downloading ${asset} ${tag}`);
   let bin: Uint8Array;
-  let sums: string;
+  let keepalive: string;
   try {
-    sums = new TextDecoder().decode(await download(`${base}/checksums.txt`));
-    const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find((f) => f[1] === asset)?.[0];
-    if (!want) throw new Error(`checksums.txt has no entry for ${asset}`);
+    const sums = new TextDecoder().decode(await download(`${base}/checksums.txt`));
+    const want = assetChecksum(sums, asset);
+    const keepaliveChecksum = assetChecksum(sums, KEEPALIVE_ASSET);
     bin = await download(`${base}/${asset}`);
     const got = createHash("sha256").update(bin).digest("hex");
-    if (got !== want) throw new Error(`sha256 mismatch for ${asset}: got ${got}, want ${want}`);
+    if (got !== want) throw new Error(`sha256 mismatch for ${asset}`);
+    const helper = await download(`${base}/${KEEPALIVE_ASSET}`);
+    if (createHash("sha256").update(helper).digest("hex") !== keepaliveChecksum) {
+      throw new Error(`sha256 mismatch for ${KEEPALIVE_ASSET}`);
+    }
+    keepalive = new TextDecoder("utf-8", { fatal: true }).decode(helper);
   } catch (err) {
     return console.error(`wx-bot update: ${(err as Error).message}`), 1;
   }
@@ -178,6 +183,8 @@ export async function cmdUpdate(current: string, args: string[]): Promise<number
     chmodSync(tmp, 0o755);
     const check = run(tmp, ["version"]);
     if (check.status !== 0) throw new Error(`the downloaded binary does not run here: ${(check.stderr || check.stdout).trim()}`);
+    const installed = /^wx-bot\s+(\S+)/.exec(check.stdout.trim())?.[1];
+    if (installed !== tag && installed !== tag.slice(1)) throw new Error(`artifact version does not match ${tag}`);
     // Atomic swap; a running binary cannot be overwritten in place on Linux.
     renameSync(tmp, target);
   } catch (err) {
@@ -188,10 +195,9 @@ export async function cmdUpdate(current: string, args: string[]): Promise<number
   }
   console.log(`wx-bot updated: ${current} -> ${tag} (${target})`);
   try {
-    const ka = await refreshKeepalive(base, sums, target);
-    if (ka) console.log(`updated ${ka}`);
+    console.log(`updated ${writeKeepalive(keepalive, target)}`);
   } catch (err) {
-    console.error(`wx-bot update: keepalive script not updated: ${(err as Error).message}`);
+    return console.error(`wx-bot update: binary installed but keepalive not updated; service was not restarted: ${(err as Error).message}`), 1;
   }
   console.log("Config, login state and inbox are unchanged; no need to scan the QR code again.");
   if (!v["no-restart"]) console.log(restartService());
