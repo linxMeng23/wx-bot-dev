@@ -4,6 +4,7 @@ import argparse
 import base64
 import gzip
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -76,6 +77,9 @@ useradd --system --home-dir {HOME} --create-home --shell /usr/sbin/nologin wxgue
 install -d -o wxguest -g "$(id -gn wxguest)" {HOME}/.local/bin
 install -m 0755 /opt/wx-smoke/wx-bot {HOME}/.local/bin/wx-bot
 runuser -u wxguest -- /usr/bin/python3 /opt/wx-smoke/fixture.py setup
+# This guest intentionally has no NIC. Do not wait for a network that cannot exist
+# on the second boot. The repository unit and target ordering remain unchanged.
+systemctl mask systemd-networkd-wait-online.service
 systemctl daemon-reload
 systemctl enable wx-bot.service wx-guest-fixture.service wx-guest-assert.service
 # First boot provisioning. On the next boot no setup/start command runs.
@@ -86,7 +90,7 @@ systemctl --no-block start wx-guest-fixture.service wx-bot.service wx-guest-asse
     }
     (scratch / "user-data").write_text("#cloud-config\n" + json.dumps(body))
     (scratch / "meta-data").write_text("instance-id: wx-bot-reboot-ci\nlocal-hostname: wx-reboot-ci\n")
-    (scratch / "network-config").write_text("version: 2\nethernets: {}\n")
+    (scratch / "network-config").write_text("config: disabled\n")
     run("cloud-localds", "--network-config=" + str(scratch / "network-config"),
         path, scratch / "user-data", scratch / "meta-data")
 
@@ -116,14 +120,17 @@ def main():
         seed(cidata, a.binary, a.unit, work)
         console = work / "guest-console.log"
         try:
-            run("qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
+            accelerated = os.access("/dev/kvm", os.R_OK | os.W_OK)
+            print("Guest acceleration:", "kvm" if accelerated else "tcg", flush=True)
+            run("qemu-system-x86_64", "-machine", "q35,accel=" + ("kvm" if accelerated else "tcg"),
+                "-cpu", "host" if accelerated else "max",
                 "-smp", "2", "-m", "2048", "-display", "none", "-monitor", "none",
                 "-serial", f"file:{console}", "-nic", "none",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE_4M.fd'}",
                 "-drive", f"if=pflash,format=raw,file={varsfile}",
                 "-drive", f"if=virtio,format=qcow2,file={disk}",
                 "-drive", f"if=virtio,format=raw,readonly=on,file={cidata}",
-                timeout=480)
+                timeout=620)
             lines = console.read_text(errors="replace").splitlines()
             payloads = [json.loads(line.split(MARKER, 1)[1]) for line in lines if MARKER in line]
             if len(payloads) != 1:
@@ -135,7 +142,11 @@ def main():
             print(MARKER + json.dumps(data, sort_keys=True), flush=True)
         except BaseException:
             if console.exists():
-                print("\n".join(console.read_text(errors="replace").splitlines()[-120:]), flush=True)
+                bootlog = console.read_text(errors="replace").splitlines()
+                for line in bootlog:
+                    if any(x in line for x in ("WX_GUEST_", "Traceback", "RuntimeError", "cloud-init", "wx-guest-assert")):
+                        print(line, flush=True)
+                print("\n".join(bootlog[-120:]), flush=True)
             raise
 
 
