@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { SendRequest, WxEvent } from "@wx-bot/core";
 import type { Config } from "./config.ts";
@@ -86,25 +86,81 @@ export function hasChatlogFiles(cfg: Config): boolean {
   return false;
 }
 
-function readChatlogFile(path: string): ChatlogRecord[] {
-  let text: string;
+export const MAX_CHATLOG_LINE_BYTES = 1024 * 1024;
+const CHATLOG_READ_BYTES = 64 * 1024;
+
+function parseChatlogLine(line: Buffer): ChatlogRecord | undefined {
+  const text = line.toString("utf8").trim();
+  if (!text) return;
   try {
-    text = readFileSync(path, "utf8");
+    const rec = JSON.parse(text) as ChatlogRecord;
+    return rec && typeof rec === "object" && !Array.isArray(rec) ? rec : undefined;
   } catch {
-    return [];
+    // A malformed line (including an incomplete tail) is not a record.
   }
-  const out: ChatlogRecord[] = [];
-  for (const line of text.split("\n")) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const rec = JSON.parse(t) as ChatlogRecord;
-      if (rec && typeof rec === "object" && !Array.isArray(rec)) out.push(rec);
-    } catch {
-      // skip malformed lines
+}
+
+/** Read a fixed file snapshot in chunks, skipping overlong lines up to LF. */
+function* readChatlogFile(path: string, chunk: Buffer): Generator<ChatlogRecord> {
+  let fd: number;
+  try {
+    // Opening a non-regular path such as a named pipe must not wait forever.
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch {
+    return;
+  }
+
+  let longLine: Buffer | undefined;
+  let used = 0;
+  let dropping = false;
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile()) return;
+    let remaining = file.size;
+    while (remaining > 0) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      if (n === 0) break;
+      remaining -= n;
+      let from = 0;
+      while (from < n) {
+        const lf = chunk.indexOf(0x0a, from);
+        const ended = lf !== -1 && lf < n;
+        const to = ended ? lf : n;
+        const size = to - from;
+        if (!dropping) {
+          if (used + size > MAX_CHATLOG_LINE_BYTES) {
+            dropping = true;
+            used = 0;
+          } else if (ended && used === 0) {
+            const rec = parseChatlogLine(chunk.subarray(from, to));
+            if (rec) yield rec;
+          } else {
+            longLine ??= Buffer.allocUnsafe(MAX_CHATLOG_LINE_BYTES);
+            chunk.copy(longLine, used, from, to);
+            used += size;
+            if (ended) {
+              const rec = parseChatlogLine(longLine.subarray(0, used));
+              if (rec) yield rec;
+            }
+          }
+        }
+        if (ended) {
+          used = 0;
+          dropping = false;
+        }
+        from = ended ? to + 1 : n;
+      }
     }
+    // A complete JSON record without a trailing LF is still a valid input.
+    if (!dropping && used > 0) {
+      const rec = parseChatlogLine(longLine!.subarray(0, used));
+      if (rec) yield rec;
+    }
+  } catch {
+    // A rotated, deleted or unreadable file must not hide other files.
+  } finally {
+    closeSync(fd);
   }
-  return out;
 }
 
 export interface ChatlogQuery {
@@ -115,23 +171,72 @@ export interface ChatlogQuery {
   limit: number;
 }
 
-/** Merge records from date files that overlap the window, oldest first. */
+interface RankedRecord {
+  record: ChatlogRecord;
+  order: number;
+}
+
+function compareRecords(a: RankedRecord, b: RankedRecord): number {
+  return (a.record.ts - b.record.ts) || (a.order - b.order);
+}
+
+/** Retain only the latest k entries in a min-heap, using scan order for ties. */
+function retainLatest(heap: RankedRecord[], entry: RankedRecord, k: number): void {
+  if (heap.length < k) {
+    let i = heap.length;
+    heap.push(entry);
+    while (i > 0) {
+      const parent = (i - 1) >>> 1;
+      if (compareRecords(heap[parent]!, entry) <= 0) break;
+      heap[i] = heap[parent]!;
+      i = parent;
+    }
+    heap[i] = entry;
+  } else if (compareRecords(entry, heap[0]!) > 0) {
+    let i = 0;
+    while (i * 2 + 1 < heap.length) {
+      let child = i * 2 + 1;
+      if (child + 1 < heap.length && compareRecords(heap[child + 1]!, heap[child]!) < 0) child += 1;
+      if (compareRecords(entry, heap[child]!) <= 0) break;
+      heap[i] = heap[child]!;
+      i = child;
+    }
+    heap[i] = entry;
+  }
+}
+
+/** Merge recent records in the window, oldest first. File order breaks ties. */
 export function queryChatlog(cfg: Config, q: ChatlogQuery): ChatlogRecord[] {
+  if (q.limit <= 0 || !Number.isSafeInteger(q.limit) || q.untilMs < q.sinceMs ||
+      !Number.isFinite(new Date(q.sinceMs).getTime()) || !Number.isFinite(new Date(q.untilMs).getTime())) return [];
+  const from = localDay(q.sinceMs);
+  const to = localDay(q.untilMs);
   const root = chatlogRoot(cfg);
   const bindings = q.binding ? [q.binding] : listBindingDirs(root);
-  const recs: ChatlogRecord[] = [];
+  const chunk = Buffer.allocUnsafe(CHATLOG_READ_BYTES);
+  const heap: RankedRecord[] = [];
+  let order = 0;
   for (const binding of bindings) {
-    for (const day of localDaysOverlapping(q.sinceMs, q.untilMs)) {
-      for (const rec of readChatlogFile(join(root, binding, `${day}.jsonl`))) {
-        if (typeof rec.ts !== "number") continue;
-        if (rec.ts < q.sinceMs || rec.ts > q.untilMs) continue;
-        if (q.with && rec.wxid !== q.with) continue;
-        recs.push(rec);
+    const dir = join(root, binding);
+    let files: string[];
+    try {
+      files = readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    // Enumerate existing date files rather than allocating every day in a
+    // potentially sparse or very long requested interval.
+    for (const file of files) {
+      const day = /^(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(file)?.[1];
+      if (!day || day < from || day > to) continue;
+      for (const record of readChatlogFile(join(dir, file), chunk)) {
+        if (!Number.isFinite(record.ts) || record.ts < q.sinceMs || record.ts > q.untilMs) continue;
+        if (q.with && record.wxid !== q.with) continue;
+        retainLatest(heap, { record, order: order++ }, q.limit);
       }
     }
   }
-  recs.sort((a, b) => a.ts - b.ts);
-  return q.limit < recs.length ? recs.slice(recs.length - q.limit) : recs;
+  return heap.sort(compareRecords).map(({ record }) => record);
 }
 
 function encodeMedia(m: ChatlogMedia): Record<string, unknown> {

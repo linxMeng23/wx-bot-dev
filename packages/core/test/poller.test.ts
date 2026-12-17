@@ -247,6 +247,73 @@ test("cursor save errors replay the old cursor without duplicate events or prema
   expect(notifications).toEqual(["xiaox:27"]);
 });
 
+test("cursor replay skips acknowledged media, saves a changed token and accepts the next attachment", async () => {
+  const key = new Uint8Array(16).fill(5);
+  const plain = new TextEncoder().encode("offline-image-fixture");
+  let downloads = 0;
+  let mediaWrites = 0;
+  const cdn = serve(() => {
+    downloads++;
+    return new Response(encryptAes128Ecb(plain, key));
+  });
+  stops.push(cdn.stop);
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  let cursorWrites = 0;
+  store.saveCursor = async (cursor) => {
+    if (++cursorWrites === 1) throw new Error("temporary write failure");
+    s.cursor = cursor;
+  };
+  const msg = {
+    message_id: "7514704890273826440",
+    from_user_id: "wxid_owner",
+    context_token: "first",
+    item_list: [
+      { type: ItemType.Image, image_item: { aeskey: toHex(key), media: { full_url: cdn.url } } },
+    ],
+  };
+  const firstId = "xiaox:7514704890273826440";
+  const secondId = "xiaox:7514704890273826441";
+  const inbox = new Inbox(memorySql());
+  const queued: string[] = [];
+  const sink = memSink();
+  const t = setup([
+    JSON.stringify({ get_updates_buf: "next", msgs: [msg] }),
+    JSON.stringify({
+      get_updates_buf: "next",
+      msgs: [{ ...msg, context_token: "changed" }, { ...msg, message_id: "7514704890273826441", context_token: "changed" }],
+    }),
+  ], {
+    extra: {
+      store,
+      inbox,
+      media: async (m: Parameters<MediaSink>[0]) => { mediaWrites++; return sink(m); },
+      onQueued: (ev: WxEvent) => {
+        queued.push(ev.event_id);
+        if (ev.event_id === firstId) inbox.ack(["xiaox"], [firstId]);
+      },
+    },
+  });
+  try {
+    await until(() => s.cursor === "next", 3000, "cursor replay committed");
+    expect(cursorWrites).toBe(2);
+    expect(t.il.requests.slice(0, 2).map(({ body }) => JSON.parse(body).get_updates_buf)).toEqual(["saved", "saved"]);
+    expect(s.tokens).toEqual({ wxid_owner: "changed" });
+    expect(t.client.contextTokens.get("wxid_owner")).toBe("changed");
+    expect(downloads).toBe(2);
+    expect(mediaWrites).toBe(2);
+    expect(queued).toEqual([firstId, secondId]);
+    const [pending] = inbox.claim(["xiaox"], 100, 60_000);
+    expect(pending?.eventId).toBe(secondId);
+    const ev = JSON.parse(new TextDecoder().decode(pending?.payload)) as WxEvent;
+    expect(ev.media).toHaveLength(1);
+    expect(sink.files.get(ev.media[0]!.path)).toEqual(plain);
+  } finally {
+    t.ctl.abort();
+    expect(await t.done).toBe("stopped");
+  }
+});
+
 test("token save errors do not expose uncommitted messages or tokens and leave the cursor unchanged", async () => {
   const { s, store } = memStore();
   s.cursor = "saved";

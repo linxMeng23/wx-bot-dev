@@ -41,6 +41,7 @@ import {
   type SqlValue,
   type WebhookConfig,
 } from "@wx-bot/core";
+import { waitForInbox } from "./wait-for-inbox.ts";
 
 export interface Env {
   WXBOT: DurableObjectNamespace<WxBinding>;
@@ -352,16 +353,7 @@ export class WxBinding extends DurableObject<Env> {
     while (!signal.aborted) {
       const out = await deliverNext(this.inbox, name, webhook, { log: (m) => console.warn(`[${name}] ${m}`) });
       if (out !== "idle") continue;
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(done, 1000);
-        const off = this.inbox.onAdd(done);
-        signal.addEventListener("abort", done, { once: true });
-        function done() {
-          clearTimeout(t);
-          off();
-          resolve();
-        }
-      });
+      await waitForInbox((wake) => this.inbox.onAdd(wake), signal, 1000);
     }
   }
 

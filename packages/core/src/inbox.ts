@@ -90,6 +90,11 @@ export class Inbox {
     return () => this.listeners.delete(fn);
   }
 
+  /** Probe the same unique event_id used by add, including acknowledged rows. */
+  hasEvent(eventId: string): boolean {
+    return this.sql.all("SELECT 1 FROM events WHERE event_id = ? LIMIT 1", eventId).length > 0;
+  }
+
   /** Queue an event. A duplicate event_id is ignored and returns false. */
   add(binding: string, eventId: string, payload: Uint8Array): boolean {
     const { changes } = this.sql.run(

@@ -17,6 +17,7 @@ ${usageLines(SPEC)}
 Prints recorded WeChat messages for the agent to read.
 --since is a Go-style duration (30m, 24h) plus day counts like 3d (N×24h).
 Default output is text, one record per line (or a few); --json prints {"records":[...]} as stored.
+Malformed JSONL rows and rows larger than the 1 MiB read limit are skipped.
 `;
 
 export const CHATLOG_DISABLED =
