@@ -38,28 +38,9 @@ journalctl -u wx-bot -n 50
 sudo systemctl restart wx-bot
 ```
 
-修好后再跑一次 `~/.local/bin/wx-bot health --grace 0`。
+修好后运行 `~/.local/bin/wx-bot health --recovery-check`；必须实际输出 `ready`，不能仅凭进程启动判断。
 
-**找不到 unit**（运行环境被替换、`/etc` 被清空）：二进制、配置、登录态都在 home 下，**不用重新扫码**。先停掉 keepalive 可能留下的 nohup 进程，再按 [Muse 第 4 步](muse.md) 重装系统 unit 并 `enable --now`：
-
-```bash
-pkill -f "wx-bot.* run$" 2>/dev/null || true
-HOME_ABS="$(cd ~ && pwd)"
-USER_NAME="$(stat -c '%U' "$HOME_ABS" 2>/dev/null || id -un)"
-curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/adapters/muse/wx-bot.service \
-  | sed "s|__HOME__|${HOME_ABS}|g; s|__USER__|${USER_NAME}|g" \
-  | tee /etc/systemd/system/wx-bot.service >/dev/null
-systemctl daemon-reload && systemctl enable --now wx-bot
-```
-
-写 `/etc` 若 Permission denied，把 `tee` 改成 `sudo tee`，两条 `systemctl` 改成 `sudo systemctl`。装好后等 15 秒：
-
-```bash
-systemctl status wx-bot --no-pager
-~/.local/bin/wx-bot health --grace 0
-```
-
-退出码必须为 0。这不是用户故意停服务，直接重装，不必先问。在你自己的聊天里告诉用户：运行环境替换导致 systemd unit 丢失，已重装，登录态还在，不用扫码。
+**找不到 unit**：运行环境替换可能清掉 `/etc`。先确认持久 home 下配置、程序和原有登录态仍在，并确认没有另一个进程管理该实例。经授权，用同一已验证安装版本里的 [Muse systemd 单元](../../adapters/muse/wx-bot.service) 按 [Muse 第 4 步](muse.md) 恢复，只保留一个管理器。只有状态仍在且授权有效时才无需扫码。
 
 ### Grok
 
@@ -75,32 +56,18 @@ journalctl --user -u wx-bot -n 50
 systemctl --user restart wx-bot
 ```
 
-修好后再跑一次 `~/.local/bin/wx-bot health --grace 0`。
+修好后运行 `~/.local/bin/wx-bot health --recovery-check`；必须实际输出 `ready`，不能仅凭进程启动判断。
 
-**找不到 unit：** 配置和登录态都在，**不用重新扫码**。按 [Grok 第 1 步](grok.md) 的 `--service` 重装 user unit（没有仓库时用下面这条，等价于 clone 后 `./install.sh --service`），再按第 7 步 enable：
+**找不到 unit：** 先确认机器确实支持 systemd 用户管理器，再从同一已验证版本恢复用户 unit。只有明确要开机启动时才执行下面两步：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh | bash -s -- --service
 systemctl --user enable --now wx-bot
-loginctl enable-linger "$(id -un)"
 loginctl show-user "$(id -un)" -p Linger
 ```
 
-`Linger` 应为 `yes`。如果报 `System has not been booted with systemd` 或没有 `systemctl`，不要装系统 unit，改走下面「不能用 systemd」。装好后等 15 秒：
+`Linger` 应为 `yes`，否则仍可能要等登录后才启动。确认 `wx-bot health --recovery-check` 输出 `ready`。原持久登录态仍在且授权有效时不需要重新扫码。
 
-```bash
-~/.local/bin/wx-bot health --grace 0
-```
-
-退出码必须为 0。在聊天里告诉用户：已重装 user unit，登录态还在，不用扫码。
-
-**不能用 systemd**（没有 `systemctl`，或上面安装失败）时，不要反复 `systemctl restart`，直接运行：
-
-```bash
-~/.local/bin/wx-bot-keepalive
-```
-
-它只输出一行：`ok` / `restarted: …` 表示已经在收消息；`NEED_USER: …` 把后面的原因告诉用户。这只是把进程拉起来，下次环境再被替换仍要按上面重装 unit 才能开机自启。详见 [Muse：运行环境会被替换时](muse.md#运行环境会被替换时)。
+**不能用 systemd**（没有 `systemctl`，或宿主未用 systemd 启动）：改用宿主支持的持久服务管理器。没有这类入口时，不承诺开机恢复。`wx-bot-keepalive` 默认只诊断，不会另起后台进程：`ok` 表示轮询成功，`pending:` 表示尚未确认就绪，`NEED_USER:` 表示需要排查或授权。
 
 ## 二维码扫了提示过期
 

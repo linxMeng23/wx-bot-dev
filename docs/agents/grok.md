@@ -53,12 +53,10 @@
    loginctl show-user "$(id -un)" -p Linger   # 应显示 Linger=yes
    ```
 
-   `install.sh --service` 已尝试开启 linger；上面再确认一次。如果报 `System has not been booted with systemd` 或没有 `systemctl`（不少云电脑如此），跳过上面三行，改为直接运行 `~/.local/bin/wx-bot-keepalive` 启动 wx-bot；开机后的启动由下一步的保活任务负责。然后按 [AGENTS.md 通用规则](../../AGENTS.md#通用规则)用 `wx-bot health --grace 0` 确认能收到消息。
+   `install.sh --service` 已尝试开启 linger；在部署机确认 `Linger=yes`。没有 systemd 时，由宿主支持的持久服务管理器负责开机启动；如果宿主没有这种入口，定时巡视也不能承诺重启后自动运行。不要并行启动后台进程。
 
-8. **建保活 routine**：Grok Bot 等 Agent 的云电脑会自动休眠，也会被自动重置；休眠或重置时 wx-bot 可能被直接停掉，安装的程序、服务、登录态都可能丢失。这一步不能省。再建一个 routine，名称如「wx-bot 保活」，触发方式选**定时、每 10 分钟**，指令写：
+8. **可选健康巡视**：用宿主支持的调度器每 10 分钟运行 `~/.local/bin/wx-bot-keepalive`。默认只观察；确认唯一进程归 systemd 用户单元管理后，可以用 `WXBOT_SUPERVISOR=systemd-user ~/.local/bin/wx-bot-keepalive` 允许重启卡住且仍运行的单元。已停止的单元不会被拉起；脚本不会下载或重装。
 
-   > 运行 `~/.local/bin/wx-bot-keepalive`（不存在就先执行 `curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/deploy/keepalive.sh -o ~/.local/bin/wx-bot-keepalive && chmod 0755 ~/.local/bin/wx-bot-keepalive`）。输出 `ok` 或 `restarted: …` 时什么都不用说，静默结束；输出 `NEED_USER: …` 时，把后面的原因翻译成中文，在聊天里告诉用户并说明怎么处理（例如登录过期就请用户重新扫码）。
-
-   这个脚本会：wx-bot 没在运行就用保存的登录状态重新启动（**不需要重新扫码**），程序文件丢了就自动重装，只有登录过期、代理失效这类它修不好的问题才输出 `NEED_USER`。
+   `ok` 表示微信轮询已成功；`pending:` 表示等待轮询或另一次检查；`NEED_USER:` 表示需要检查配置、服务或授权。健康不代表对方已收到消息。脚本丢失请从当前项目已验证的安装版本恢复。
 
 9. **告诉用户**：先用自己的微信给 ClawBot 发一条消息，之后就能对话。

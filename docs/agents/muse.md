@@ -92,51 +92,8 @@ wx-bot 跑在**你自己的运行环境**里（不是用户的 Mac），作为 s
 - **还在（不用重新扫码）**：`~/.local/bin/wx-bot`、`~/.config/wx-bot/`（配置和 env）、`~/.local/state/wx-bot/`（登录态、收件箱）、`~/.local/bin/wx-bot-keepalive`
 - **没了**：`/etc/systemd/system/wx-bot.service`（第 4 步的系统 unit），服务不再自启
 
-`wx-bot-keepalive` 在 user unit 不存在时：有 `/etc` 下的 system unit 就 `sudo -n systemctl restart wx-bot`（`sudo -n` 失败则 nohup）；unit 也没了就 `setsid nohup wx-bot run`。只输出一行 `ok` / `restarted: …` / `NEED_USER: …`。nohup 能把收消息拉起来，但下次再换环境仍不会自启，所以还是要把 unit 装回去。
+此时需要宿主支持的启动入口，或由运维恢复同一安装版本的 systemd 单元。单元已安装且只由系统级 systemd 管理时，可将 `WXBOT_SUPERVISOR=systemd-system ~/.local/bin/wx-bot-keepalive` 加入已授权的巡检。默认只观察；显式开启后仅对仍处于 active 的卡死单元发出 `try-restart`，不会启动已停止的服务、切换管理器、自动重新安装或重试扫码。不授予巡检额外系统权限。
 
-**做法 A（推荐，默认 hook 不用改）**：第 5 步的 hook 在 `health --liveness` 失败时唤醒你。按 [断线排查](troubleshoot.md#服务没在运行) 做：
-
-```bash
-systemctl cat wx-bot
-```
-
-提示找不到 unit 时，先停掉 keepalive 可能留下的 nohup 进程，再重做第 4 步：
-
-```bash
-pkill -f "wx-bot.* run$" 2>/dev/null || true
-HOME_ABS="$(cd ~ && pwd)"
-USER_NAME="$(stat -c '%U' "$HOME_ABS" 2>/dev/null || id -un)"
-curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/adapters/muse/wx-bot.service \
-  | sed "s|__HOME__|${HOME_ABS}|g; s|__USER__|${USER_NAME}|g" \
-  | tee /etc/systemd/system/wx-bot.service >/dev/null
-systemctl daemon-reload && systemctl enable --now wx-bot
-```
-
-写 `/etc` 若 Permission denied，把 `tee` 改成 `sudo tee`，两条 `systemctl` 改成 `sudo systemctl`。然后等 15 秒：
-
-```bash
-~/.local/bin/wx-bot health --binding muse --grace 0
-```
-
-退出码为 0 即恢复。在 Muse 聊天里告诉用户：运行环境替换导致 systemd unit 丢失，已重装，登录态还在，不用扫码。
-
-**做法 B（hook 里先自拉起）**：检测脚本在 `health --liveness` 失败、准备 wake 时先跑一次 `wx-bot-keepalive`，收消息能马上恢复；仍要 wake，好让你按做法 A 把 unit 装回去。把第 5 步脚本里 liveness 那段换成：
-
-```sh
-if health="$("$WXBOT" health --binding "$BINDING" --liveness 2>&1)"; then
-	rm -f "$MARK"
-	echo "silent"
-elif [ -f "$MARK" ] && [ -z "$(find "$MARK" -mmin +60 2>/dev/null)" ]; then
-	echo "silent"
-else
-	ka=""
-	if [ -x "${HOME}/.local/bin/wx-bot-keepalive" ]; then
-		ka="$("${HOME}/.local/bin/wx-bot-keepalive" 2>&1 || true)"
-	fi
-	mkdir -p "$(dirname "$MARK")"
-	touch "$MARK"
-	echo "wake: wx-bot 异常：$health${ka:+；keepalive: $ka}"
-fi
-```
-
-keepalive 可能要跑十几秒（启动后再探活）。输出 `NEED_USER: …` 时把原因告诉用户；`restarted: …` 之后仍然按做法 A 重装 unit（先 `pkill` 再 `enable --now`，避免和 nohup 进程抢端口）。
+- 先用 `systemctl cat wx-bot` 确认单元仍存在。丢失时，用当前 **同一固定版本** 的 `adapters/muse/wx-bot.service` 按第 4 步恢复；先检查是否已有管理员启动的旧进程，不用模糊进程匹配杀进程。
+- 用 `~/.local/bin/wx-bot health --binding muse --recovery-check` 确认收到成功轮询。仅看到进程启动或脚本输出 `pending:` 还不算已恢复。
+- 仅当原有持久状态仍在且授权未过期时无需重新扫码；真实微信收发与宿主重置后能否自启须分别验收。
