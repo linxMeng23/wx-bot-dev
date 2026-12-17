@@ -28,7 +28,7 @@
 ---
 
 > [!IMPORTANT]
-> **🤖 如果你是 Agent：先读 [`AGENTS.md`](https://github.com/lawrencewzen/wx-bot/blob/main/AGENTS.md)，找到你对应的文件，按步骤执行。**
+> **🤖 如果你是 Agent：先读 [`AGENTS.md`](https://github.com/linxMeng23/wx-bot-dev/blob/main/AGENTS.md)，找到你对应的文件，按步骤执行。**
 > Grok Bot：创建 routine 后，**必须在聊天回复里直接发出「Webhook URL」和「Webhook key」两个字段链接**，用户自己找不到。
 
 ## 特点
@@ -49,39 +49,41 @@ WeChat ──iLink──▶ wx-bot (inbox) ──webhook / pull──▶ Agent
 把这句话发给你的 Grok Bot 或 Muse：
 
 ```
-帮我用 wx-bot 把微信接入你：https://github.com/lawrencewzen/wx-bot
+帮我使用 wx-bot-dev 维护版把微信接入你：https://github.com/linxMeng23/wx-bot-dev
 ```
 
-它会自己装好，你只需要**用微信扫码**（Grok 还要你点两个链接，把 URL 贴回聊天、把 key 填进加密框）。
+维护版需要有权访问仓库或事先获得维护版制品；安装后你需要**用微信扫码**（Grok 还要你点两个链接，把 URL 贴回聊天、把 key 填进加密框）。
 
 > [!NOTE]
 > 装好后**先用微信给 ClawBot 发一条消息**，Agent 才能回复你。
 
 > [!WARNING]
-> Grok Bot 等 Agent 的云电脑会自动休眠，也会被自动重置；休眠或重置时 wx-bot 可能被直接停掉，安装的程序、服务、登录态都可能丢失。请按 [Grok 安装第 8 步](docs/agents/grok.md#安装步骤) 配好每 10 分钟的保活。登录态丢了需要重新扫码，期间收不到微信消息。
+> Grok Bot 等 Agent 的云电脑会自动休眠，也会被自动重置；休眠或重置时 wx-bot 可能被直接停掉，安装的程序、服务、登录态都可能丢失。[定时健康巡视](docs/agents/grok.md#安装步骤)不能替代宿主的开机启动入口。登录态丢了需要重新扫码，期间收不到微信消息。
 
 其他接法：[Pi Durable（Docker）](docs/integrations/pi-durable.md) · [Cloudflare Workers](docs/integrations/cloudflare.md) · 手动安装 ↓
 
 ### 手动安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh | bash
-# 源码安装：git clone 后运行 ./install.sh --service（--service 同时装开机自启）
+git clone https://github.com/linxMeng23/wx-bot-dev.git
+cd wx-bot-dev
+./install.sh            # 从已检出的源码构建；需要 Bun
 ```
 
 编辑 `~/.config/wx-bot/config.json`，参考 [webhook 示例](examples/config.example.json) 或 [pull 示例](examples/config.pull.example.json)；密钥写进 `~/.config/wx-bot/env`，配置里用 `env:VAR` 引用。
 
 ```bash
 wx-bot login xiaox          # 微信扫码
-wx-bot run                  # 启动
-wx-bot health --grace 0     # 退出码 0 才算装好
+wx-bot run                  # 或交给服务管理器启动，二选一
 ```
+
+在另一个终端运行 `wx-bot health --recovery-check`，`ready` 表示微信轮询已成功。若用 systemd 管理服务，安装时加 `--service`，再启用该单元，不同时手工启动。
 
 ## 对接
 
 **收**：每条消息是一个 JSON 事件，含 `event_id`、`from_wxid`、`text`、`voice_text`、`media[]`（本机文件路径）。**同一事件可能送达多次，按 `event_id` 去重。**
 
-- webhook：POST 到你的地址，返回 2xx 即送达。
+- webhook：POST 到你的地址，返回 2xx 只表示接收端接受了事件，不等于助手执行完成或手机收到回复。
 - pull：`wx-bot inbox pull --lease 5m` 领取，处理完 `wx-bot inbox ack <event_id>`。
 
 **回**：
@@ -103,13 +105,12 @@ wx-bot send --binding xiaox --to <wxid> --image ./a.jpg   # 还有 --file / --vi
 | 查微信聊天记录 | `wx-bot chatlog [--since 24h] [--with wxid]` |
 | 排查收不到消息 | `wx-bot health --grace 0` |
 | 重放已放弃（dead）的消息 | `wx-bot inbox requeue [--binding B] [event_id...]` |
-| 升级（不用重新扫码） | `wx-bot update` |
-| 回滚 | `wx-bot update --version <版本>` |
+| 升级或回滚 | 使用授权取得的固定版本，见[维护版升级](docs/agents/upgrade.md) |
 | 卸载 | `wx-bot uninstall --yes`（加 `--keep-data` 保留登录） |
 
 配置项 `chatlog_days`（整数，默认 `0` 关闭）开启后，收发原文按天追加到 `<state_dir>/chatlog/<binding>/<YYYY-MM-DD>.jsonl`，并保留最近 N 天；改回 `0` 只停止写入，不删已有文件。聊天记录是隐私数据，默认不写。查询用 `wx-bot chatlog --since 24h`（可加 `--with <wxid>`、`--binding`、`--limit`、`--json`）；未开启且没有历史文件时退出码 1，并提示如何打开。
 
-v0.4.0 之前的版本，重跑一遍 `install.sh` 即可升级。也可以直接让 Agent「把 wx-bot 升级到最新版」。
+维护版与原上游独立发布。没有维护版制品或镜像访问权限时停止，不要用原上游同名版本替代。
 
 ## 常见问题
 

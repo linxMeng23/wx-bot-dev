@@ -18,11 +18,11 @@
 
 ### 安装步骤
 
-1. **安装 wx-bot**
+1. **安装维护版 wx-bot**：从有访问权限、已选定版本或提交的 checkout 构建。不能访问维护版时停止，不自动改装原上游。
 
    ```bash
-   git clone https://github.com/lawrencewzen/wx-bot
-   cd wx-bot
+   git clone https://github.com/linxMeng23/wx-bot-dev.git
+   cd wx-bot-dev
    ./install.sh --service
    ```
 

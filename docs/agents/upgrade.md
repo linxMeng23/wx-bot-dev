@@ -1,24 +1,18 @@
-# wx-bot 升级
+# wx-bot 维护版升级
 
-> 先读仓库根目录的 [AGENTS.md](../../AGENTS.md)：其中的「通用规则」同样适用，本文不再重复。
+维护版与原上游（`lawrencewzen/wx-bot`）独立发布。先确认当前安装来源与目标版本。没有维护制品或访问权限时停止，不回退到上游。
 
-用户让你「升级 wx-bot」时执行。配置、登录状态、收件箱都兼容，**不需要重新扫码**。
+1. **保留状态**：在可恢复的卷上保留配置、会话、收件箱和媒体；不要把快照上传到仓库。升级不替代已过期会话的重新授权。
+2. **准备同标签的制品**：有权限的运营方通过 GitHub 正常登录或发行工具，选中 `linxMeng23/wx-bot-dev` 的固定标签 `vX.Y.Z`，下载平台二进制、`wx-bot-keepalive` 和 `checksums.txt`，将它们放到服务主机上的本地目录。哈希用于校验文件完整性，不是签名；它无法代替对可信来源的核对。没有带哈希的 keepalive 的旧发行不支持此流程。
+3. **从同标签维护版 checkout 安装**：
 
-1. **升级**：
-   - 先试 `~/.local/bin/wx-bot update`（v0.4.0 及以后都有）。
-   - 报 `unknown command "update"` 说明是旧版（包括 Go 版 v0.3.x），改用：
+   ```bash
+   WXBOT_ARTIFACT_DIR=/path/to/vX.Y.Z ./install.sh --version vX.Y.Z
+   wx-bot version
+   wx-bot health --recovery-check
+   ```
 
-     ```bash
-     curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh | bash
-     ```
+   缺件、校验失败或二进制报告的版本不符时停止。实际主机操作前确认服务允许重启。以 `ready` 和一轮本人微信收发验收，而不是仅看进程运行。
+4. **可选的显式镜像**：只有运营方已提供可信维护版发行镜像时，才用 `WXBOT_RELEASE_BASE=https://mirror.example/releases wx-bot update --version vX.Y.Z`。镜像须自己在 `/download/vX.Y.Z/` 下直接提供同版本文件，不接受重定向。URL 不嵌入凭据；需鉴权的发行走第 2 步。`wx-bot update --check --version vX.Y.Z` 只对比已安装版本，不请求网络或验证制品。
 
-   两种方式都会自动选对文件（含 musl）、校验 sha256、替换程序、同时安装或更新 `wx-bot-keepalive`（v0.4.6 起），并重启正在运行的 systemd / launchd 服务。输出里出现 `restart it` 时，按提示手动重启（例如 Muse 的系统服务需要 `sudo systemctl restart wx-bot`）。
-2. **确认**：`wx-bot version` 是新版本；等 15 秒后 `wx-bot health --grace 0` 退出码为 0。
-3. **更新 routine / hook 指令**：
-   - 回复如果写的是 `--text '<回复>'`，改成 `--text -` 加带引号的 heredoc（见 [AGENTS.md 通用规则](../../AGENTS.md#通用规则)），引号就不用再手动转义。
-   - 加上 alert 事件的处理（v0.4.4 起）：`kind` 为 `alert` 时把 `alert.message` 和 `alert.hint` 在你自己的聊天里告诉用户，不要回微信。Grok 按 [Grok 安装](grok.md#安装步骤) 第 2 步最后一条改 routine 指令；Muse 按下一步。
-4. **Muse 还要更新 hook**：对照 [`adapters/muse/wechat-hook.sh`](../../adapters/muse/wechat-hook.sh) 和 [Muse 安装](muse.md) 第 5、6 步，确认你的 hook 在没有新事件时会运行 `wx-bot health --liveness`、异常时唤醒你，`poll_interval_secs` 为 5，且唤醒指令里包含第 6 步的 A、B 两种情况。没有就改上，先 dry run 再启用。
-5. **Grok 确认开机自启和保活**：`loginctl show-user "$(id -un)" -p Linger` 不是 `Linger=yes` 就执行 `loginctl enable-linger "$(id -un)"`；没有「wx-bot 保活」routine 就按 [Grok 安装](grok.md#安装步骤) 第 8 步建一个。Muse 确认 `systemctl is-enabled wx-bot` 为 `enabled`。
-6. **告诉用户**：从哪个版本升级到哪个版本，并请用户发一条微信确认能正常对话。
-
-出问题需要回滚：`wx-bot update --version <旧版本号>`。Docker 部署（例如 Pi Durable）不用这一节：改镜像标签后 `docker compose up -d`。
+**回滚**：使用已验证的旧维护版标签、制品和匹配的 checkout，保留状态卷。涉及数据格式时先核对向后兼容性或验证恢复流程，不覆盖升级后产生的新消息。Docker 版回到已验收的固定维护镜像摘要，不删除原卷。

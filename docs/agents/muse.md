@@ -4,20 +4,14 @@
 
 wx-bot 跑在**你自己的运行环境**里（不是用户的 Mac），作为 systemd 服务常驻；消息进入本地收件箱，由一个 hook 每隔几秒检测，有新消息就唤醒你，你再领取、回复、确认。以下路径里的 `~` 都是你运行环境的 home 目录。
 
-1. **安装**（直接下载发布版，单文件约 90 MB）
+1. **安装维护版**：用有访问权限的 checkout，固定到已选择的版本或提交。以下命令及第 4 步在该 checkout 内执行。
 
    ```bash
-   mkdir -p ~/.local/bin
-   case "$(uname -m)" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; esac
-   LIBC=""; ls /lib/ld-musl-* >/dev/null 2>&1 && LIBC=_musl      # Alpine 等 musl 系统
-   ASSET="wx-bot_linux_${ARCH}${LIBC}"
-   BASE=https://github.com/lawrencewzen/wx-bot/releases/latest/download
-   cd ~/.local/bin
-   curl -fLO "$BASE/$ASSET" && curl -fLO "$BASE/checksums.txt"
-   sha256sum -c --ignore-missing checksums.txt
-   mv "$ASSET" wx-bot && chmod 0755 wx-bot && rm checksums.txt
+   ./install.sh               # 从当前维护版 checkout 构建，需要 Bun
    ~/.local/bin/wx-bot version
    ```
+
+   如使用预编译制品，按[维护版升级指南](upgrade.md)准备同版本的本地制品。不要用上游的 latest 或上游的 unit 替代。
 
 2. **写配置**：`~/.config/wx-bot/config.json`（目录权限 0700，文件 0600），内容取自 [`examples/config.pull.example.json`](../../examples/config.pull.example.json)，binding 名为 `muse`，`"delivery": "pull"`。pull 模式不需要 webhook URL 和 key。
 
@@ -50,14 +44,14 @@ wx-bot 跑在**你自己的运行环境**里（不是用户的 Mac），作为 s
    ```bash
    HOME_ABS="$(cd ~ && pwd)"
    USER_NAME="$(stat -c '%U' "$HOME_ABS" 2>/dev/null || id -un)"
-   curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/adapters/muse/wx-bot.service \
+   cat adapters/muse/wx-bot.service \
      | sed "s|__HOME__|${HOME_ABS}|g; s|__USER__|${USER_NAME}|g" \
      | tee /etc/systemd/system/wx-bot.service >/dev/null
    systemctl daemon-reload && systemctl enable --now wx-bot
    systemctl status wx-bot --no-pager && ~/.local/bin/wx-bot status
    ```
 
-   写 `/etc` 若 Permission denied，把 `tee` 改成 `sudo tee`，上面的 `systemctl` 改成 `sudo systemctl`。`systemctl is-enabled wx-bot` 应为 `enabled`：系统服务随电脑开机自动启动，重启后不用管。`status` 应显示 `logged_in: true`、`delivery: pull`。再等 15 秒运行 `~/.local/bin/wx-bot health --binding muse --grace 0`，退出码必须为 0；否则按输出提示处理（最常见的是第 2 步的代理没写）。**每次重新扫码或改了 env 文件后都要 `systemctl restart wx-bot`**。运行环境会清掉 `/etc` 时见[运行环境会被替换时](#运行环境会被替换时)。
+   写 `/etc` 若 Permission denied，把 `tee` 改成 `sudo tee`，上面的 `systemctl` 改成 `sudo systemctl`。`systemctl is-enabled wx-bot` 应为 `enabled`：系统服务随电脑开机自动启动，重启后不用管。`status` 应显示 `logged_in: true`、`delivery: pull`。运行 `~/.local/bin/wx-bot health --binding muse --recovery-check`；只有返回 `ready` 才表示已成功轮询；否则按输出提示处理（最常见的是第 2 步的代理没写）。**每次重新扫码或改了 env 文件后都要 `systemctl restart wx-bot`**。运行环境会清掉 `/etc` 时见[运行环境会被替换时](#运行环境会被替换时)。
 
 5. **建 hook**：按 [`adapters/muse/wechat-hook.sh`](../../adapters/muse/wechat-hook.sh) 在 `~/hooks/scripts/` 下写检测脚本，套用你的 hook 脚本协议：
    - `wx-bot inbox count --binding muse` 大于 0 时 `wake`（有新消息）；

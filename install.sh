@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 # Install or upgrade wx-bot.
 #
-#   curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh | bash
-#   ./install.sh                      # from a checkout
+#   ./install.sh                      # build from an authenticated checkout
+#   WXBOT_ARTIFACT_DIR=/path/to/vX.Y.Z ./install.sh --version vX.Y.Z
 #
 # Upgrading keeps config, login state and inbox; a running service is restarted.
 set -euo pipefail
-
-REPO="lawrencewzen/wx-bot"
-RAW_BASE="${WXBOT_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main}"
 
 usage() {
   cat <<'EOF'
@@ -16,18 +13,17 @@ Install or upgrade wx-bot (Linux / macOS only).
 
 Usage: install.sh [--system] [--service] [--prefix DIR] [--version vX.Y.Z] [--release]
 
-From a checkout with bun installed it builds from source; otherwise it downloads
-a release binary (musl build on Alpine) and verifies its sha256. An existing
+From a checkout with Bun installed it builds from source. For a prepared release,
+set WXBOT_ARTIFACT_DIR to the local artifact directory and pin --version. Both
+the platform binary and keepalive helper are verified before installation. An existing
 install is upgraded in place: config, login state and inbox are kept, and a
 running wx-bot service is restarted.
 
   --system    install to /usr/local/bin (default: ~/.local/bin)
   --service   install systemd --user unit (Linux) or launchd plist (macOS)
   --prefix    install prefix (default ~/.local or /usr/local with --system)
-  --version   install this release tag instead of the latest
-  --release   download a release even when building from source is possible
-
-Environment: WXBOT_BINARY=/path/to/wx-bot installs a binary you already have.
+  --version   require this exact release tag for the local artifact directory
+  --release   use the local release artifacts, also requires --version
 EOF
 }
 
@@ -41,8 +37,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --system) SYSTEM=1; shift ;;
     --service) SERVICE=1; shift ;;
-    --prefix) PREFIX="$2"; shift 2 ;;
-    --version) TAG="$2"; shift 2 ;;
+    --prefix) [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }; PREFIX="$2"; shift 2 ;;
+    --version) [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }; TAG="$2"; shift 2 ;;
     --release) FORCE_RELEASE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage; exit 2 ;;
@@ -89,8 +85,6 @@ if [[ -z "$PREFIX" ]]; then
 fi
 BINDIR="${PREFIX}/bin"
 TARGET="${BINDIR}/wx-bot"
-mkdir -p "$BINDIR"
-
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -102,12 +96,44 @@ if [[ -n "$SRC" && -f "$SRC" ]]; then
   [[ -f "$d/examples/config.example.json" ]] && ROOT="$d"
 fi
 
-# repo_file <path> <dest>: copy from the checkout, or download it.
+if [[ -z "$ROOT" ]]; then
+  echo "Run install.sh from the authenticated maintenance checkout; standalone or piped installs are disabled." >&2
+  exit 1
+fi
+
+if [[ -n "${WXBOT_BINARY:-}${WXBOT_RELEASE_URL:-}${WXBOT_RAW_URL:-}" ]]; then
+  echo "Unverified binary and legacy URL overrides are disabled; use WXBOT_ARTIFACT_DIR and --version." >&2
+  exit 2
+fi
+
 repo_file() {
-  if [[ -n "$ROOT" ]]; then
-    cp "$ROOT/$1" "$2"
+  cp "$ROOT/$1" "$2"
+}
+
+# Do not let checksum tools skip a missing, duplicated, or malformed asset
+# entry. Verify only the named file staged in the temporary directory.
+verify_local_asset() {
+  local name="$1" expected actual
+  expected="$(awk -v name="$name" '
+    { file = $2; sub(/^\*/, "", file) }
+    file == name {
+      count++
+      if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) bad = 1
+      sum = tolower($1)
+    }
+    END { if (count != 1 || bad) exit 1; print sum }
+  ' "$TMP/checksums.txt")" || {
+    echo "checksums.txt must have exactly one valid entry for $name" >&2
+    return 1
+  }
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$TMP/$name")"
   else
-    curl -fsSL --retry 3 -o "$2" "$RAW_BASE/$1"
+    actual="$(shasum -a 256 "$TMP/$name")"
+  fi
+  if [[ "${actual%% *}" != "$expected" ]]; then
+    echo "sha256 mismatch for $name" >&2
+    return 1
   fi
 }
 
@@ -126,10 +152,20 @@ fi
 
 # ---------- get the new binary into $TMP/wx-bot ----------
 
-if [[ -n "${WXBOT_BINARY:-}" ]]; then
-  echo "using $WXBOT_BINARY"
-  cp "$WXBOT_BINARY" "$TMP/wx-bot"
-elif [[ -n "$ROOT" && "$FORCE_RELEASE" -eq 0 && -z "$TAG" ]] && command -v bun >/dev/null 2>&1; then
+if [[ -n "$TAG${WXBOT_ARTIFACT_DIR:-}" || "$FORCE_RELEASE" -eq 1 ]]; then
+  if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || -z "${WXBOT_ARTIFACT_DIR:-}" ]]; then
+    echo "Local release install requires WXBOT_ARTIFACT_DIR and --version vX.Y.Z." >&2
+    exit 2
+  fi
+  ASSET="wx-bot_${OS}_${ARCH}${LIBC}"
+  for name in checksums.txt "$ASSET" wx-bot-keepalive; do
+    cp "$WXBOT_ARTIFACT_DIR/$name" "$TMP/$name"
+  done
+  verify_local_asset "$ASSET"
+  verify_local_asset wx-bot-keepalive
+  mv "$TMP/$ASSET" "$TMP/wx-bot"
+  mv "$TMP/wx-bot-keepalive" "$TMP/keepalive"
+elif command -v bun >/dev/null 2>&1; then
   VERSION="${VERSION:-}"
   if [[ -z "$VERSION" ]] && command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || true)"
@@ -139,24 +175,10 @@ elif [[ -n "$ROOT" && "$FORCE_RELEASE" -eq 0 && -z "$TAG" ]] && command -v bun >
   (cd "$ROOT" && bun install --frozen-lockfile --production --filter @wx-bot/cli >/dev/null)
   (cd "$ROOT/packages/cli" && bun build src/main.ts --compile --minify \
     --define WXBOT_VERSION="\"${VERSION}\"" --outfile "$TMP/wx-bot" >/dev/null)
+  repo_file deploy/keepalive.sh "$TMP/keepalive"
 else
-  # Always download: a dist/ left over from an older build (e.g. the Go
-  # version) must never be reinstalled by accident.
-  ASSET="wx-bot_${OS}_${ARCH}${LIBC}"
-  if [[ -n "$TAG" ]]; then
-    BASE="${WXBOT_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
-  else
-    BASE="${WXBOT_RELEASE_URL:-https://github.com/${REPO}/releases/latest/download}"
-  fi
-  echo "downloading ${ASSET} (${TAG:-latest release})"
-  curl -fL --retry 3 --progress-bar -o "$TMP/$ASSET" "$BASE/$ASSET"
-  curl -fsSL --retry 3 -o "$TMP/checksums.txt" "$BASE/checksums.txt"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$TMP" && sha256sum -c --ignore-missing --quiet checksums.txt)
-  else
-    (cd "$TMP" && shasum -a 256 -c --ignore-missing --quiet checksums.txt)
-  fi
-  mv "$TMP/$ASSET" "$TMP/wx-bot"
+  echo "Bun is unavailable; provide a local checked release with WXBOT_ARTIFACT_DIR and --version." >&2
+  exit 1
 fi
 chmod 0755 "$TMP/wx-bot"
 NEW_VERSION="$("$TMP/wx-bot" version 2>/dev/null | awk '{print $2}' || true)"
@@ -165,13 +187,18 @@ if [[ -z "$NEW_VERSION" ]]; then
   exit 1
 fi
 
+if [[ -n "$TAG" && "$NEW_VERSION" != "${TAG#v}" && "$NEW_VERSION" != "$TAG" ]]; then
+  echo "Artifact version does not match $TAG; refusing installation." >&2
+  exit 1
+fi
+
+mkdir -p "$BINDIR"
 # Replace atomically: a running binary cannot be overwritten in place on Linux.
 cp "$TMP/wx-bot" "${TARGET}.new.$$"
 mv -f "${TARGET}.new.$$" "$TARGET"
 
 # ---------- keepalive helper (refreshed on every install / upgrade) ----------
-# Restarts wx-bot run if it is down; meant for a scheduled agent routine.
-repo_file deploy/keepalive.sh "$TMP/keepalive"
+# Periodic health check; only the configured service manager owns startup.
 sed 's|\$HOME/.local/bin/wx-bot|'"${TARGET}"'|' "$TMP/keepalive" > "$TMP/keepalive.sh"
 install -m 0755 "$TMP/keepalive.sh" "${BINDIR}/wx-bot-keepalive"
 echo "installed ${BINDIR}/wx-bot-keepalive"
@@ -223,10 +250,10 @@ if [[ "$SERVICE" -eq 1 ]]; then
       [[ -z "$OLD_VERSION" ]] && echo "enable with: systemctl --user enable --now wx-bot"
     fi
     # A user service only starts at boot when lingering is on. Without systemd
-    # as init (common on agent cloud computers) neither works: use keepalive.
+    # as init (common on agent cloud computers) neither works.
     if [[ ! -d /run/systemd/system ]]; then
       echo "this machine was not booted with systemd: the unit above will not run."
-      echo "start wx-bot with ${BINDIR}/wx-bot-keepalive and schedule it every 10 minutes."
+      echo "use a supported host service manager; keepalive does not start a stopped process."
     elif command -v loginctl >/dev/null 2>&1; then
       if loginctl enable-linger "$(id -un)" 2>/dev/null; then
         echo "lingering enabled: the user service starts at boot"
@@ -285,11 +312,11 @@ if [[ -n "$OLD_VERSION" ]]; then
   else
     echo "wx-bot upgraded: ${OLD_VERSION} -> ${NEW_VERSION} (${TARGET})"
   fi
-  echo "Config, login state and inbox are unchanged; no need to scan the QR code again."
+  echo "Config, login state and inbox are retained; an expired login still requires reauthorization."
   restart_service
   cat <<EOF
 
-From v0.4.0 on, upgrade with: wx-bot update
+To upgrade later, use a pinned maintenance artifact or rebuild from the checkout.
 EOF
   exit 0
 fi
@@ -304,5 +331,5 @@ Next steps:
   3. ${TARGET} run
 
 Put ${BINDIR} on PATH if needed. Replies are plain text (no Markdown).
-Upgrade later with: wx-bot update
+Upgrade later using a pinned maintenance artifact or the checkout.
 EOF

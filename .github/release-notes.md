@@ -1,16 +1,11 @@
-## 如何升级
+## 维护版 __VERSION__
 
-配置、登录状态、收件箱都兼容，**不需要重新扫码**；正在运行的 wx-bot 服务会自动重启。
+请先确认发行仓库是 `linxMeng23/wx-bot-dev`。由有权限的运营方准备同标签的平台二进制、`wx-bot-keepalive` 与 `checksums.txt`，再从同标签 checkout 固定版本安装：
 
-| 你现在的版本 | 升级命令 |
-| --- | --- |
-| v0.4.0 及以后 | `wx-bot update` |
-| 任何版本（包括 Go 版 v0.3.x） | `curl -fsSL https://raw.githubusercontent.com/lawrencewzen/wx-bot/main/install.sh \| bash` |
-| Docker（如 Pi Durable） | 镜像改为 `ghcr.io/lawrencewzen/wx-bot:__VERSION_NUM__`，然后 `docker compose up -d` |
+```bash
+WXBOT_ARTIFACT_DIR=/path/to/__VERSION__ ./install.sh --version __VERSION__
+wx-bot version
+wx-bot health --recovery-check
+```
 
-让 Agent 升级：对 Grok Bot / Muse 说「帮我把 wx-bot 升级到最新版」，它会按 [升级说明](https://github.com/lawrencewzen/wx-bot/blob/main/docs/agents/upgrade.md) 执行。
-
-升级后用 `wx-bot version` 确认版本为 `__VERSION__`。需要回滚：`wx-bot update --version <旧版本>`。
-
----
-
+详见[维护版安装、升级与回滚](https://github.com/linxMeng23/wx-bot-dev/blob/__VERSION__/docs/agents/upgrade.md)。不要从上游下载同名文件来替代。
