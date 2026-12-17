@@ -1,0 +1,26 @@
+name: isolated Linux guest reboot
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/guest-reboot.yml'
+      - 'scripts/smoke-guest-reboot.py'
+      - 'scripts/guest-reboot-fixture.py'
+      - 'adapters/muse/wx-bot.service'
+permissions:
+  contents: read
+jobs:
+  reboot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun build packages/cli/src/main.ts --compile --outfile "$RUNNER_TEMP/wx-guest-binary"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf cloud-image-utils
+      - run: python3 scripts/smoke-guest-reboot.py "$RUNNER_TEMP/wx-guest-binary" adapters/muse/wx-bot.service
