@@ -77,11 +77,9 @@ useradd --system --home-dir {HOME} --create-home --shell /usr/sbin/nologin wxgue
 install -d -o wxguest -g "$(id -gn wxguest)" {HOME}/.local/bin
 install -m 0755 /opt/wx-smoke/wx-bot {HOME}/.local/bin/wx-bot
 runuser -u wxguest -- /usr/bin/python3 /opt/wx-smoke/fixture.py setup
-# This guest intentionally has no NIC. Do not wait for a network that cannot exist
-# on the second boot. The repository unit and target ordering remain unchanged.
-systemctl mask systemd-networkd-wait-online.service
 systemctl daemon-reload
 systemctl enable wx-bot.service wx-guest-fixture.service wx-guest-assert.service
+printf '%s\\n' 'WX_GUEST_PROVISIONED' > /dev/console
 # First boot provisioning. On the next boot no setup/start command runs.
 systemctl --no-block start wx-guest-fixture.service wx-bot.service wx-guest-assert.service
 """, "0755"),
@@ -90,7 +88,10 @@ systemctl --no-block start wx-guest-fixture.service wx-bot.service wx-guest-asse
     }
     (scratch / "user-data").write_text("#cloud-config\n" + json.dumps(body))
     (scratch / "meta-data").write_text("instance-id: wx-bot-reboot-ci\nlocal-hostname: wx-reboot-ci\n")
-    (scratch / "network-config").write_text("config: disabled\n")
+    (scratch / "network-config").write_text(
+        "version: 2\nethernets:\n  fixture:\n    match:\n"
+        "      macaddress: '52:54:00:12:34:56'\n    dhcp4: true\n    dhcp6: false\n"
+    )
     run("cloud-localds", "--network-config=" + str(scratch / "network-config"),
         path, scratch / "user-data", scratch / "meta-data")
 
@@ -125,7 +126,11 @@ def main():
             run("qemu-system-x86_64", "-machine", "q35,accel=" + ("kvm" if accelerated else "tcg"),
                 "-cpu", "host" if accelerated else "max",
                 "-smp", "2", "-m", "2048", "-display", "none", "-monitor", "none",
-                "-serial", f"file:{console}", "-nic", "none",
+                "-serial", f"file:{console}",
+                # A guest-only virtual DHCP link lets network-online complete.
+                # restrict=on and no forwarding keep the guest off the host and Internet.
+                "-netdev", "user,id=fixture,restrict=on",
+                "-device", "virtio-net-pci,netdev=fixture,mac=52:54:00:12:34:56",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE_4M.fd'}",
                 "-drive", f"if=pflash,format=raw,file={varsfile}",
                 "-drive", f"if=virtio,format=qcow2,file={disk}",
