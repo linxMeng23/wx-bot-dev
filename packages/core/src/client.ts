@@ -77,8 +77,8 @@ export class IlinkClient {
   }
 
   /**
-   * One getupdates long-poll. A client-side timeout (server held the request
-   * past timeoutMs + 10s) returns an empty response, like the official plugin.
+   * One getupdates long-poll. A local timeout is a transport failure, not
+   * a successful empty response from the server.
    */
   async getUpdates(cursor: string, timeoutMs: number, signal?: AbortSignal): Promise<GetUpdatesResponse> {
     const ctl = new AbortController();
@@ -95,7 +95,7 @@ export class IlinkClient {
       if (resp.status !== 200) throw new Error(`getupdates: status ${resp.status}`);
       return parseIlinkJson<GetUpdatesResponse>(await resp.text());
     } catch (err) {
-      if (ctl.signal.aborted && !signal?.aborted) return {};
+      if (ctl.signal.aborted && !signal?.aborted) throw ctl.signal.reason;
       throw err;
     } finally {
       clearTimeout(timer);
